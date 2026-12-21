@@ -640,6 +640,24 @@ def eval_agent(agent: str, body: EvalIn, request: Request) -> dict[str, Any]:
             "eval_result": evidence}
 
 
+@app.get("/v1/agents/{agent}/package")
+def get_agent_package(agent: str, request: Request) -> dict[str, Any]:
+    """Read the editable package (prompt/skills) for the authoring UI; team-scoped."""
+    try:
+        package = load_package(_catalog_dir(), agent)
+    except PackageError as exc:
+        raise HTTPException(status_code=404, detail={"error": "agent_package_not_found", "message": str(exc)}) from exc
+    team = _team_of(request)
+    if team is not None and team != package["owner"]:
+        raise HTTPException(status_code=403, detail={"error": "team_scope_denied", "owner": package["owner"]})
+    return {
+        "agent": package["agent"], "version": package["version"], "owner": package["owner"],
+        "model": package["model"], "tools": package["tools"], "package_digest": package["package_digest"],
+        "evals_digest": package["evals_digest"], "prompt": package["prompt"],
+        "skills": [{"name": s["name"], "version": s["version"], "body": s["body"]} for s in package["skills"]],
+    }
+
+
 @app.post("/v1/agents/{agent}/publish")
 def publish_agent(agent: str, body: PublishIn, request: Request) -> dict[str, Any]:
     """Publish a catalog package to docket: agent → version → signed eval → promote."""

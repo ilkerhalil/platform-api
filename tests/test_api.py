@@ -247,6 +247,19 @@ def test_draft_and_propose_flow(tmp_path, monkeypatch):
                                                 capture_output=True, text=True).stdout.splitlines() if line.startswith("worktree ")]) == 1
 
 
+def test_package_read_is_team_scoped(tmp_path, monkeypatch):
+    client = _client(tmp_path, monkeypatch)
+    res = client.get("/v1/agents/claim-triage/package")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["agent"] == "claim-triage" and "prompt" in body and body["skills"][0]["body"]
+    assert body["package_digest"] == api.load_package(api._catalog_dir(), "claim-triage")["package_digest"]
+    assert client.get("/v1/agents/yok/package").status_code == 404
+    monkeypatch.setenv("PLATFORM_API_TOKENS", json.dumps({"tok-b": {"team": "claims-b"}}))
+    denied = client.get("/v1/agents/claim-triage/package", headers={"Authorization": "Bearer tok-b"})
+    assert denied.status_code == 403 and denied.json()["detail"]["error"] == "team_scope_denied"
+
+
 def test_self_service_eval_endpoint(tmp_path, monkeypatch):
     import platform_api.app as api
     client = _client(tmp_path, monkeypatch)
