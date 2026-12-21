@@ -486,8 +486,8 @@ def test_flow_runs_steps_and_failure_branch(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "_run_worker", fake_worker)
 
     flows = client.get("/v1/flows")
-    assert flows.status_code == 200 and flows.json()["total"] == 1
-    assert flows.json()["flows"][0]["name"] == "claim-flow"
+    assert flows.status_code == 200 and flows.json()["total"] == 2
+    assert [f["name"] for f in flows.json()["flows"]] == ["claim-flow", "claim-parallel-flow"]
 
     started = client.post("/v1/flows/claim-flow/run", json={"request_no": "flow-1", "input": "ekstre borcu?"})
     assert started.status_code == 202, started.text
@@ -534,6 +534,92 @@ def test_flow_runs_steps_and_failure_branch(tmp_path, monkeypatch):
         "  - id: b\n    agent: claim-triage\n    on_success: a\n", encoding="utf-8")
     assert client.post("/v1/flows/bad-cycle/run", json={"request_no": "flow-3", "input": "x"}).status_code == 404
     assert client.post("/v1/flows/yok/run", json={"request_no": "flow-4", "input": "x"}).status_code == 404
+
+
+def test_parallel_flow_runs_branches_concurrently(tmp_path, monkeypatch):
+    import threading as _threading
+    import time as _time
+    client = _client(tmp_path, monkeypatch)
+    monkeypatch.setenv("QUEUE_CONCURRENCY", "4")
+    stats = {"active": 0, "max": 0}
+    lock = _threading.Lock()
+
+    def fake_worker(task_id, trace_id, payload):
+        with lock:
+            stats["active"] += 1
+            stats["max"] = max(stats["max"], stats["active"])
+        api._update(task_id, status="calisiyor")
+        _time.sleep(0.15)
+        api._update(task_id, status="tamamlandi", result="R:" + payload.get("input", ""), steps=1)
+        with lock:
+            stats["active"] -= 1
+
+    monkeypatch.setattr(api, "_run_worker", fake_worker)
+    started = client.post("/v1/flows/claim-parallel-flow/run", json={
+        "request_no": "par-1", "input": "ekstre borcu?"})
+    assert started.status_code == 202, started.text
+    flow_id = started.json()["task_id"]
+    for _ in range(200):
+        task = client.get(f"/v1/tasks/{flow_id}").json()
+        if task["status"] in {"tamamlandi", "basarisiz", "iptal_edildi"}:
+            break
+        _time.sleep(0.05)
+    assert task["status"] == "tamamlandi", task
+    assert [(s["id"], s["status"]) for s in task["flow_steps"]] == [
+        ("triage", "tamamlandi"), ("taksit", "tamamlandi"), ("merge", "tamamlandi")]
+    assert stats["max"] >= 2, stats  # the two fan-out branches overlapped
+    merge = task["flow_steps"][2]
+    assert "R:ekstre borcu?" in (merge["result"] or "")
+
+
+def test_queue_concurrency_fifo_and_cancel(tmp_path, monkeypatch):
+    import threading as _threading
+    import time as _time
+    client = _client(tmp_path, monkeypatch)
+    monkeypatch.setenv("QUEUE_CONCURRENCY", "1")
+    for _ in range(100):
+        q0 = client.get("/v1/queue").json()
+        if q0["active"] == 0 and q0["queued"] == 0:
+            break
+        _time.sleep(0.02)
+    started, release = _threading.Event(), _threading.Event()
+    order: list[str] = []
+
+    def fake_worker(task_id, trace_id, payload):
+        order.append(payload["request_id"])
+        if payload["request_id"] == "q-1":
+            api._update(task_id, status="calisiyor")
+            started.set()
+            release.wait(5)
+        api._update(task_id, status="tamamlandi", result="ok", steps=1)
+
+    monkeypatch.setattr(api, "_run_worker", fake_worker)
+    ids = {}
+    for req in ("q-1", "q-2", "q-3"):
+        res = client.post("/v1/tasks", json={"request_no": req, "agent": "claim-triage", "input": "ekstre"})
+        assert res.status_code == 201
+        ids[req] = res.json()["task_id"]
+    assert started.wait(2)
+    queued = None
+    for _ in range(100):
+        queued = client.get("/v1/queue").json()
+        if queued["active"] == 1 and len(queued["tasks"]) == 2:
+            break
+        _time.sleep(0.02)
+    assert queued["concurrency"] == 1 and queued["active"] == 1 and queued["queued"] == 2
+    assert [(t["request_no"], t["position"]) for t in queued["tasks"]] == [("q-2", 1), ("q-3", 2)]
+    assert client.get(f"/v1/tasks/{ids['q-3']}").json()["status"] == "sirada"
+    cancelled = client.post(f"/v1/tasks/{ids['q-3']}/cancel")
+    assert cancelled.status_code == 200 and cancelled.json()["status"] == "iptal_edildi"
+    release.set()
+    for _ in range(100):
+        if (client.get(f"/v1/tasks/{ids['q-1']}").json()["status"] == "tamamlandi"
+                and client.get(f"/v1/tasks/{ids['q-2']}").json()["status"] == "tamamlandi"
+                and client.get("/v1/queue").json()["active"] == 0):
+            break
+        _time.sleep(0.02)
+    assert order == ["q-1", "q-2"]  # FIFO, canceled queued task never started
+    assert client.get(f"/v1/tasks/{ids['q-3']}").json()["status"] == "iptal_edildi"
 
 
 def test_unknown_agent_404_and_cancel_marks_task(tmp_path, monkeypatch):

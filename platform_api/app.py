@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -58,6 +59,15 @@ A2A_STATE = {
 TERMINAL = {"tamamlandi", "basarisiz", "durduruldu", "iptal_edildi", "reddedildi", "onay_bekliyor"}
 ACTIVE = {"sirada", "calisiyor"}
 
+# In-process task queue: pending items wait in FIFO order; at most
+# QUEUE_CONCURRENCY tasks run at once. Pending payloads are persisted on the
+# task row (`payload_json`) so a restart can requeue tasks still in `sirada`.
+_PENDING: deque[tuple[str, str, dict[str, Any]]] = deque()
+_PENDING_IDS: set[str] = set()
+_ACTIVE_TASKS: set[str] = set()
+_QUEUE_LOCK = threading.RLock()
+QUEUE_CONCURRENCY_DEFAULT = 6
+
 
 def _db_path() -> str:
     return os.environ.get("PLATFORM_API_DB", str(os.path.join(os.getcwd(), "platform-api.db")))
@@ -91,7 +101,8 @@ def _connect() -> sqlite3.Connection:
             parent_trace_id TEXT,
             chain_json TEXT,
             flow_name TEXT,
-            flow_steps_json TEXT
+            flow_steps_json TEXT,
+            payload_json TEXT
         );
         CREATE TABLE IF NOT EXISTS promotion (
             promotion_id TEXT PRIMARY KEY,
@@ -126,6 +137,8 @@ def _connect() -> sqlite3.Connection:
         con.execute("ALTER TABLE task ADD COLUMN flow_name TEXT")
     if "flow_steps_json" not in columns:
         con.execute("ALTER TABLE task ADD COLUMN flow_steps_json TEXT")
+    if "payload_json" not in columns:
+        con.execute("ALTER TABLE task ADD COLUMN payload_json TEXT")
     return con
 
 
@@ -352,6 +365,63 @@ def _update(task_id: str, **fields: Any) -> None:
         con.close()
 
 
+def _queue_concurrency() -> int:
+    try:
+        value = int(os.environ.get("QUEUE_CONCURRENCY", str(QUEUE_CONCURRENCY_DEFAULT)) or QUEUE_CONCURRENCY_DEFAULT)
+    except ValueError:
+        value = QUEUE_CONCURRENCY_DEFAULT
+    return max(1, min(value, 32))
+
+
+def _queue_snapshot() -> dict[str, int]:
+    with _QUEUE_LOCK:
+        return {"concurrency": _queue_concurrency(), "active": len(_ACTIVE_TASKS), "queued": len(_PENDING)}
+
+
+def _pump_queue() -> None:
+    """Start pending tasks while concurrency slots are free."""
+    starting: list[tuple[str, str, dict[str, Any]]] = []
+    with _QUEUE_LOCK:
+        limit = _queue_concurrency()
+        while _PENDING and len(_ACTIVE_TASKS) < limit:
+            task_id, trace_id, payload = _PENDING.popleft()
+            _PENDING_IDS.discard(task_id)
+            con = _connect()
+            try:
+                row = con.execute("SELECT status FROM task WHERE task_id=?", (task_id,)).fetchone()
+            finally:
+                con.close()
+            if not row or row["status"] != "sirada":
+                continue
+            _ACTIVE_TASKS.add(task_id)
+            starting.append((task_id, trace_id, payload))
+    for task_id, trace_id, payload in starting:
+        threading.Thread(
+            target=_run_queued_task, args=(task_id, trace_id, payload), daemon=True,
+            name=f"task-{task_id}",
+        ).start()
+
+
+def _enqueue_task(task_id: str, trace_id: str, payload: dict[str, Any]) -> None:
+    with _QUEUE_LOCK:
+        if task_id in _ACTIVE_TASKS or task_id in _PENDING_IDS:
+            return
+        _PENDING.append((task_id, trace_id, payload))
+        _PENDING_IDS.add(task_id)
+    _pump_queue()
+
+
+def _run_queued_task(task_id: str, trace_id: str, payload: dict[str, Any]) -> None:
+    try:
+        _run_worker(task_id, trace_id, payload)
+    except Exception as exc:  # noqa: BLE001 - a crashed worker must free its slot
+        _update(task_id, status="basarisiz", error=str(exc)[:300])
+    finally:
+        with _QUEUE_LOCK:
+            _ACTIVE_TASKS.discard(task_id)
+        _pump_queue()
+
+
 def _watch_runtime(task_id: str, trace_id: str) -> None:
     base = _runtime_url()
     deadline = time.time() + 120
@@ -396,12 +466,32 @@ def _watch_runtime(task_id: str, trace_id: str) -> None:
 
 
 def _run_worker(task_id: str, trace_id: str, payload: dict[str, Any]) -> None:
+    con = _connect()
+    try:
+        row = con.execute("SELECT status FROM task WHERE task_id=?", (task_id,)).fetchone()
+    finally:
+        con.close()
+    if row and row["status"] == "iptal_edildi":
+        return
+    _update(task_id, status="calisiyor")
     base = _runtime_url()
     try:
         with httpx.Client(timeout=10.0) as client:
             res = client.post(base + "/v1/runs", json=payload)
         if res.status_code not in (200, 202):
             _update(task_id, status="basarisiz", error=f"runtime {res.status_code}: {res.text[:200]}")
+            return
+        con = _connect()
+        try:
+            now_row = con.execute("SELECT status FROM task WHERE task_id=?", (task_id,)).fetchone()
+        finally:
+            con.close()
+        if now_row and now_row["status"] == "iptal_edildi":
+            try:
+                with httpx.Client(timeout=3.0) as client:
+                    client.post(base + f"/v1/runs/{trace_id}/cancel")
+            except Exception:  # noqa: BLE001
+                pass
             return
         _watch_runtime(task_id, trace_id)
     except Exception as exc:  # noqa: BLE001
@@ -1046,7 +1136,8 @@ def _submit_task(body: TaskIn, team: str | None) -> JSONResponse:
         "chain": chain,
         "max_steps": 4,
     }
-    threading.Thread(target=_run_worker, args=(trace_id, trace_id, payload), daemon=True).start()
+    _update(trace_id, payload_json=json.dumps(payload, ensure_ascii=False))
+    _enqueue_task(trace_id, trace_id, payload)
     return JSONResponse(status_code=201, content=_task_dict(row, replayed=False))
 
 
@@ -1106,17 +1197,133 @@ def _flow_worker(flow_task_id: str, trace_id: str, flow: dict[str, Any], body: d
     def save_steps() -> None:
         _update(flow_task_id, flow_steps_json=json.dumps(records, ensure_ascii=False))
 
+    def parent_cancelled() -> bool:
+        con = _connect()
+        try:
+            parent = con.execute("SELECT status FROM task WHERE task_id=?", (flow_task_id,)).fetchone()
+        finally:
+            con.close()
+        return bool(parent and parent["status"] == "iptal_edildi")
+
+    def cancel_child(child_id: str, child_trace: str) -> None:
+        try:
+            with httpx.Client(timeout=3.0) as client:
+                client.post(_runtime_url() + f"/v1/runs/{child_trace}/cancel")
+        except Exception:  # noqa: BLE001
+            pass
+        _update(child_id, status="iptal_edildi", error="flow_cancelled")
+
     while current != "end":
-        if run_steps >= flow["max_steps"]:
+        step = steps[current]
+        branches = step.get("parallel")
+        needed = len(branches) if branches else 1
+        if run_steps + needed > flow["max_steps"]:
             status, error = "basarisiz", "flow_max_steps_exceeded"
             break
-        con = _connect()
-        parent = con.execute("SELECT status FROM task WHERE task_id=?", (flow_task_id,)).fetchone()
-        con.close()
-        if parent and parent["status"] == "iptal_edildi":
+        if parent_cancelled():
             status, error = "iptal_edildi", "flow_cancelled"
             break
-        step = steps[current]
+
+        if branches:
+            started: list[tuple[dict[str, Any], dict[str, Any], str, str]] = []
+            start_failed = False
+            for branch in branches:
+                rendered = _render_flow_input(branch["input"], body["input"], prev, results)
+                child_request = f"{flow_task_id}:{branch['id']}:{run_steps}"
+                try:
+                    response = _submit_task(TaskIn(
+                        request_no=child_request, agent=branch["agent"], input=rendered,
+                        caller=body["caller"], environment=body["environment"],
+                        pilot_group=body["pilot_group"], parent_trace_id=trace_id,
+                    ), team)
+                    child = json.loads(response.body) if isinstance(response, JSONResponse) else response
+                except Exception as exc:  # noqa: BLE001
+                    records.append({"id": branch["id"], "agent": branch["agent"], "parent_step": step["id"],
+                                    "status": "basarisiz", "task_id": None, "trace_id": None,
+                                    "result": None, "error": str(exc)[:200]})
+                    save_steps()
+                    start_failed = True
+                    break
+                record = {"id": branch["id"], "agent": branch["agent"], "parent_step": step["id"],
+                          "status": "calisiyor", "task_id": child["task_id"], "trace_id": child["trace_id"],
+                          "result": None, "error": None}
+                records.append(record)
+                started.append((branch, record, child["task_id"], child["trace_id"]))
+            save_steps()
+            if start_failed:
+                for _, record, child_id, child_trace in started:
+                    cancel_child(child_id, child_trace)
+                    record.update(status="iptal_edildi", error="flow_cancelled")
+                save_steps()
+                status, error = "basarisiz", f"flow_step_start_failed:{step['id']}"
+                break
+
+            pending_children = {child_id: (record, child_trace) for _, record, child_id, child_trace in started}
+            cancelled = False
+            step_deadline = time.time() + 120
+            while pending_children and time.time() < step_deadline:
+                con = _connect()
+                parent = con.execute("SELECT status FROM task WHERE task_id=?", (flow_task_id,)).fetchone()
+                child_ids = list(pending_children)
+                rows = con.execute(
+                    f"SELECT * FROM task WHERE task_id IN ({','.join('?' for _ in child_ids)})", child_ids
+                ).fetchall()
+                con.close()
+                if parent and parent["status"] == "iptal_edildi":
+                    for child_id, (record, child_trace) in pending_children.items():
+                        cancel_child(child_id, child_trace)
+                        record.update(status="iptal_edildi", error="flow_cancelled")
+                    cancelled = True
+                    break
+                changed = False
+                for row in rows:
+                    info = pending_children.get(row["task_id"])
+                    if info and row["status"] in FLOW_TERMINAL:
+                        record = info[0]
+                        record.update(status=row["status"], result=row["result"], error=row["error"])
+                        pending_children.pop(row["task_id"])
+                        changed = True
+                if changed:
+                    save_steps()
+                if not pending_children:
+                    break
+                time.sleep(0.05)
+            if cancelled:
+                save_steps()
+                status, error = "iptal_edildi", "flow_cancelled"
+                break
+            if pending_children:
+                for record, _ in pending_children.values():
+                    record.update(status="basarisiz", error="flow_step_timeout")
+                save_steps()
+                status, error = "basarisiz", f"flow_step_timeout:{step['id']}"
+                break
+
+            run_steps += len(branches)
+            branch_records = [record for _, record, _, _ in started]
+            for record in branch_records:
+                if record["status"] == "tamamlandi":
+                    results[record["id"]] = record["result"] or ""
+            failures = [record for record in branch_records if record["status"] != "tamamlandi"]
+            if not failures:
+                prev = "\n".join(f"{record['id']}: {record['result'] or ''}" for record in branch_records)
+                current = step["on_success"]
+                if current == "end":
+                    status, result = "tamamlandi", prev
+                    break
+                continue
+            cancelled_branch = next((r for r in failures if r["status"] == "iptal_edildi"), None)
+            if cancelled_branch is not None:
+                status, error = "iptal_edildi", cancelled_branch["error"] or "step_cancelled"
+                break
+            target = step["on_failure"]
+            if target == "end":
+                first = failures[0]
+                status, error = "basarisiz", first["error"] or f"step_{first['id']}_{first['status']}"
+                break
+            current = target
+            continue
+
         rendered = _render_flow_input(step["input"], body["input"], prev, results)
         child_request = f"{flow_task_id}:{step['id']}:{run_steps}"
         try:
@@ -1147,12 +1354,7 @@ def _flow_worker(flow_task_id: str, trace_id: str, flow: dict[str, Any], body: d
             child_row = con.execute("SELECT * FROM task WHERE task_id=?", (child_id,)).fetchone()
             con.close()
             if parent and parent["status"] == "iptal_edildi":
-                try:
-                    with httpx.Client(timeout=3.0) as client:
-                        client.post(_runtime_url() + f"/v1/runs/{child_trace}/cancel")
-                except Exception:  # noqa: BLE001
-                    pass
-                _update(child_id, status="iptal_edildi", error="flow_cancelled")
+                cancel_child(child_id, child_trace)
                 record.update(status="iptal_edildi", error="flow_cancelled")
                 cancelled = True
                 break
@@ -1283,6 +1485,31 @@ def run_flow(flow_name: str, body: FlowRunIn, request: Request) -> Any:
         daemon=True,
     ).start()
     return JSONResponse(status_code=202, content=_task_dict(row))
+
+
+@app.get("/v1/queue")
+def get_queue(request: Request) -> dict[str, Any]:
+    team = _team_of(request)
+    snapshot = _queue_snapshot()
+    with _QUEUE_LOCK:
+        positions = {item[0]: index + 1 for index, item in enumerate(_PENDING)}
+    con = _connect()
+    try:
+        if team is None:
+            rows = con.execute("SELECT * FROM task WHERE status='sirada' ORDER BY created_at ASC").fetchall()
+        else:
+            rows = con.execute(
+                "SELECT * FROM task WHERE status='sirada' AND team=? ORDER BY created_at ASC", (team,)
+            ).fetchall()
+        tasks = [
+            {"task_id": row["task_id"], "trace_id": row["trace_id"], "request_no": row["request_no"],
+             "agent": row["agent"], "team": row["team"], "position": positions.get(row["task_id"]),
+             "created_at": row["created_at"]}
+            for row in rows
+        ]
+        return {**snapshot, "tasks": tasks, "total": len(tasks)}
+    finally:
+        con.close()
 
 
 @app.get("/v1/tasks")
@@ -1557,6 +1784,26 @@ def fleet(request: Request) -> dict[str, Any]:
                 "active": sum(counts.get(s, 0) for s in ACTIVE)}
     finally:
         con.close()
+
+
+@app.on_event("startup")
+def _recover_queued_tasks() -> None:
+    """Requeue tasks left in `sirada` with a persisted payload after a restart."""
+    con = _connect()
+    try:
+        rows = con.execute(
+            "SELECT task_id, trace_id, payload_json FROM task WHERE status='sirada' AND payload_json IS NOT NULL "
+            "ORDER BY created_at ASC"
+        ).fetchall()
+    finally:
+        con.close()
+    for row in rows:
+        try:
+            payload = json.loads(row["payload_json"])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(payload, dict):
+            _enqueue_task(row["task_id"], row["trace_id"], payload)
 
 
 @app.get("/v1/tasks/{task_id}/trace")
