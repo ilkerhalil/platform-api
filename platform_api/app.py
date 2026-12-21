@@ -7,6 +7,8 @@ runtime in turn talks only to agent-gateway.  The console calls this API only.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import sqlite3
@@ -39,10 +41,12 @@ A2A_STATE = {
     "tamamlandi": "COMPLETED",
     "insana_aktarildi": "INPUT_REQUIRED",
     "iptal_edildi": "CANCELED",
+    "reddedildi": "CANCELED",
     "durduruldu": "FAILED",
     "basarisiz": "FAILED",
 }
-TERMINAL = {"tamamlandi", "basarisiz", "durduruldu", "iptal_edildi", "onay_bekliyor"}
+TERMINAL = {"tamamlandi", "basarisiz", "durduruldu", "iptal_edildi", "reddedildi", "onay_bekliyor"}
+ACTIVE = {"sirada", "calisiyor"}
 
 
 def _db_path() -> str:
@@ -72,10 +76,14 @@ def _connect() -> sqlite3.Connection:
             approval_json TEXT,
             cost_usd REAL NOT NULL DEFAULT 0,
             created_at REAL NOT NULL,
-            updated_at REAL NOT NULL
+            updated_at REAL NOT NULL,
+            team TEXT
         );
         """
     )
+    columns = [r[1] for r in con.execute("PRAGMA table_info(task)").fetchall()]
+    if "team" not in columns:
+        con.execute("ALTER TABLE task ADD COLUMN team TEXT")
     return con
 
 
@@ -102,6 +110,24 @@ def _ops_url() -> str:
     return os.environ.get("OPS_URL", "http://127.0.0.1:8404").rstrip("/")
 
 
+def _gateway_url() -> str:
+    return os.environ.get("GATEWAY_URL", "http://127.0.0.1:8402").rstrip("/")
+
+
+def _gateway_headers() -> dict[str, str]:
+    token = os.environ.get("GATEWAY_APPROVAL_TOKEN", "")
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def _team_of(request: Request) -> str | None:
+    return getattr(request.state, "team", None)
+
+
+def _can_see(row: sqlite3.Row, request: Request) -> bool:
+    team = _team_of(request)
+    return team is None or (("team" in row.keys()) and row["team"] == team)
+
+
 def _task_dict(row: sqlite3.Row, replayed: bool | None = None) -> dict[str, Any]:
     out = {
         "task_id": row["task_id"],
@@ -114,6 +140,7 @@ def _task_dict(row: sqlite3.Row, replayed: bool | None = None) -> dict[str, Any]
         "caller": json.loads(row["caller_json"]),
         "environment": row["environment"],
         "pilot_group": row["pilot_group"],
+        "team": row["team"] if "team" in row.keys() else None,
         "status": row["status"],
         "a2a_state": A2A_STATE.get(row["status"], "FAILED"),
         "result": row["result"],
@@ -175,6 +202,7 @@ class TaskIn(BaseModel):
     environment: str = "pilot"
     pilot_group: str | None = None
     version: str | None = None
+    team: str | None = None
 
 
 def _docket_check(agent: str, environment: str = "pilot") -> str | None:
@@ -223,6 +251,49 @@ def _update(task_id: str, **fields: Any) -> None:
         con.close()
 
 
+def _watch_runtime(task_id: str, trace_id: str) -> None:
+    base = _runtime_url()
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        con = _connect()
+        row = con.execute("SELECT status FROM task WHERE task_id=?", (task_id,)).fetchone()
+        con.close()
+        if row and row["status"] in {"iptal_edildi", "reddedildi"}:
+            return
+        with httpx.Client(timeout=5.0) as client:
+            status_res = client.get(base + f"/v1/runs/{trace_id}")
+        if status_res.status_code == 404:
+            time.sleep(0.1)
+            continue
+        if status_res.status_code != 200:
+            _update(task_id, status="basarisiz", error=f"runtime status {status_res.status_code}")
+            return
+        data = status_res.json()
+        status = data.get("status", "basarisiz")
+        fields: dict[str, Any] = {
+            "status": status,
+            "result": data.get("result"),
+            "error": data.get("error"),
+            "steps": int(data.get("steps", 0) or 0),
+            "approval_json": json.dumps(data["approval"], ensure_ascii=False) if data.get("approval") else None,
+        }
+        if status in TERMINAL:
+            cost = 0.0
+            try:
+                with httpx.Client(timeout=3.0) as client:
+                    ops_res = client.get(_ops_url() + f"/v1/runs/{trace_id}")
+                if ops_res.status_code == 200:
+                    cost = float(ops_res.json().get("cost_usd", 0.0) or 0.0)
+            except Exception:  # noqa: BLE001
+                pass
+            fields["cost_usd"] = cost
+        _update(task_id, **fields)
+        if status in TERMINAL:
+            return
+        time.sleep(0.1)
+    _update(task_id, status="basarisiz", error="timeout_waiting_for_runtime")
+
+
 def _run_worker(task_id: str, trace_id: str, payload: dict[str, Any]) -> None:
     base = _runtime_url()
     try:
@@ -231,55 +302,34 @@ def _run_worker(task_id: str, trace_id: str, payload: dict[str, Any]) -> None:
         if res.status_code not in (200, 202):
             _update(task_id, status="basarisiz", error=f"runtime {res.status_code}: {res.text[:200]}")
             return
-        deadline = time.time() + 60
-        while time.time() < deadline:
-            con = _connect()
-            row = con.execute("SELECT status FROM task WHERE task_id=?", (task_id,)).fetchone()
-            con.close()
-            if row and row["status"] == "iptal_edildi":
-                return
-            with httpx.Client(timeout=5.0) as client:
-                status_res = client.get(base + f"/v1/runs/{trace_id}")
-            if status_res.status_code == 404:
-                time.sleep(0.1)
-                continue
-            if status_res.status_code != 200:
-                _update(task_id, status="basarisiz", error=f"runtime status {status_res.status_code}")
-                return
-            data = status_res.json()
-            status = data.get("status", "basarisiz")
-            fields: dict[str, Any] = {
-                "status": status,
-                "result": data.get("result"),
-                "error": data.get("error"),
-                "steps": int(data.get("steps", 0) or 0),
-                "approval_json": json.dumps(data["approval"], ensure_ascii=False) if data.get("approval") else None,
-            }
-            if status in TERMINAL:
-                cost = 0.0
-                try:
-                    with httpx.Client(timeout=3.0) as client:
-                        ops_res = client.get(_ops_url() + f"/v1/runs/{trace_id}")
-                    if ops_res.status_code == 200:
-                        cost = float(ops_res.json().get("cost_usd", 0.0) or 0.0)
-                except Exception:  # noqa: BLE001
-                    pass
-                fields["cost_usd"] = cost
-            _update(task_id, **fields)
-            if status in TERMINAL:
-                return
-            time.sleep(0.1)
-        _update(task_id, status="basarisiz", error="timeout_waiting_for_runtime")
+        _watch_runtime(task_id, trace_id)
     except Exception as exc:  # noqa: BLE001
         _update(task_id, status="basarisiz", error=str(exc)[:300])
 
 
 @app.middleware("http")
 async def _token_gate(request: Request, call_next: Any) -> Any:
-    token = os.environ.get("PLATFORM_API_TOKEN", "")
-    if token and request.url.path.startswith("/v1") and request.method != "OPTIONS":
-        if request.headers.get("authorization") != f"Bearer {token}":
+    request.state.team = None
+    if not request.url.path.startswith("/v1") or request.method == "OPTIONS" or request.url.path.startswith("/v1/webhooks/"):
+        return await call_next(request)
+    tokens_raw = os.environ.get("PLATFORM_API_TOKENS", "")
+    if tokens_raw:
+        try:
+            tokens = json.loads(tokens_raw)
+        except ValueError:
+            return JSONResponse(status_code=503, content={"error": "invalid_tokens_config"})
+        auth = request.headers.get("authorization", "")
+        token = auth[7:] if auth.startswith("Bearer ") else ""
+        spec = tokens.get(token)
+        if not isinstance(spec, dict) or not spec.get("team"):
             return JSONResponse(status_code=401, content={"error": "unauthorized"})
+        request.state.team = str(spec["team"])
+        return await call_next(request)
+    token = os.environ.get("PLATFORM_API_TOKEN", "")
+    if token and request.headers.get("authorization") != f"Bearer {token}":
+        return JSONResponse(status_code=401, content={"error": "unauthorized"})
+    if token:
+        request.state.team = "default"
     return await call_next(request)
 
 
@@ -369,12 +419,28 @@ def publish_agent(agent: str, body: PublishIn) -> dict[str, Any]:
 
 
 @app.post("/v1/tasks")
-def create_task(body: TaskIn) -> Any:
+def create_task(body: TaskIn, request: Request) -> Any:
+    team = _team_of(request) or body.team
     con = _connect()
     try:
         existing = con.execute("SELECT * FROM task WHERE request_no=?", (body.request_no,)).fetchone()
         if existing:
+            if team is not None and (existing["team"] or None) != team:
+                raise HTTPException(status_code=409, detail={"error": "request_no_conflict"})
             return JSONResponse(status_code=200, content=_task_dict(existing, replayed=True))
+        quotas_raw = os.environ.get("TEAM_QUOTAS", "")
+        if quotas_raw and team:
+            try:
+                quota = int(json.loads(quotas_raw).get(team, 0) or 0)
+            except (ValueError, AttributeError, TypeError):
+                quota = 0
+            if quota > 0:
+                active = con.execute(
+                    "SELECT COUNT(*) FROM task WHERE team=? AND status IN ('sirada','calisiyor')",
+                    (team,),
+                ).fetchone()[0]
+                if active >= quota:
+                    raise HTTPException(status_code=429, detail={"error": "team_quota_exceeded", "team": team, "quota": quota})
         try:
             package = load_package(_catalog_dir(), body.agent)
         except PackageError as exc:
@@ -387,12 +453,12 @@ def create_task(body: TaskIn) -> Any:
         now = time.time()
         con.execute(
             """INSERT INTO task (task_id,trace_id,request_no,agent,version,package_digest,input,caller_json,
-                                 environment,pilot_group,status,created_at,updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                 environment,pilot_group,status,created_at,updated_at,team)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 trace_id, trace_id, body.request_no, body.agent, version, package["package_digest"],
                 body.input, json.dumps(body.caller, ensure_ascii=False), body.environment,
-                body.pilot_group, "sirada", now, now,
+                body.pilot_group, "sirada", now, now, team,
             ),
         )
         con.commit()
@@ -429,22 +495,26 @@ def create_task(body: TaskIn) -> Any:
 
 
 @app.get("/v1/tasks")
-def list_tasks(limit: int = 50) -> dict[str, Any]:
+def list_tasks(request: Request, limit: int = 50) -> dict[str, Any]:
     limit = max(1, min(limit, 200))
+    team = _team_of(request)
     con = _connect()
     try:
-        rows = con.execute("SELECT * FROM task ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        if team is None:
+            rows = con.execute("SELECT * FROM task ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        else:
+            rows = con.execute("SELECT * FROM task WHERE team=? ORDER BY created_at DESC LIMIT ?", (team, limit)).fetchall()
         return {"tasks": [_task_dict(r) for r in rows], "total": len(rows)}
     finally:
         con.close()
 
 
 @app.get("/v1/tasks/{task_id}")
-def get_task(task_id: str) -> Any:
+def get_task(task_id: str, request: Request) -> Any:
     con = _connect()
     try:
         row = con.execute("SELECT * FROM task WHERE task_id=? OR trace_id=?", (task_id, task_id)).fetchone()
-        if row is None:
+        if row is None or not _can_see(row, request):
             raise HTTPException(status_code=404, detail={"error": "task_not_found", "task_id": task_id})
         return _task_dict(row)
     finally:
@@ -452,11 +522,11 @@ def get_task(task_id: str) -> Any:
 
 
 @app.post("/v1/tasks/{task_id}/cancel")
-def cancel_task(task_id: str) -> Any:
+def cancel_task(task_id: str, request: Request) -> Any:
     con = _connect()
     try:
         row = con.execute("SELECT * FROM task WHERE task_id=? OR trace_id=?", (task_id, task_id)).fetchone()
-        if row is None:
+        if row is None or not _can_see(row, request):
             raise HTTPException(status_code=404, detail={"error": "task_not_found", "task_id": task_id})
         try:
             with httpx.Client(timeout=5.0) as client:
@@ -473,3 +543,168 @@ def cancel_task(task_id: str) -> Any:
         return _task_dict(fresh)
     finally:
         con.close()
+
+
+class ApproveIn(BaseModel):
+    approver: str = Field(min_length=1)
+
+
+class DenyIn(BaseModel):
+    approver: str = Field(min_length=1)
+    reason: str | None = None
+
+
+@app.post("/v1/tasks/{task_id}/approve")
+def approve_task(task_id: str, body: ApproveIn, request: Request) -> Any:
+    con = _connect()
+    try:
+        row = con.execute("SELECT * FROM task WHERE task_id=? OR trace_id=?", (task_id, task_id)).fetchone()
+        if row is None or not _can_see(row, request):
+            raise HTTPException(status_code=404, detail={"error": "task_not_found", "task_id": task_id})
+        if row["status"] != "onay_bekliyor":
+            raise HTTPException(status_code=409, detail={"error": "task_not_waiting_for_approval", "status": row["status"]})
+        approval = json.loads(row["approval_json"] or "{}")
+        if not approval.get("tool"):
+            raise HTTPException(status_code=409, detail={"error": "approval_missing_tool"})
+        try:
+            with httpx.Client(timeout=5.0) as client:
+                gres = client.post(
+                    _gateway_url() + "/v1/approvals",
+                    json={
+                        "trace_id": row["trace_id"], "tool": approval["tool"],
+                        "args": approval.get("args") or {}, "approved_by": body.approver, "single_use": True,
+                    },
+                    headers=_gateway_headers(),
+                )
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=503, detail={"error": "gateway_unreachable", "message": str(exc)[:200]}) from exc
+        if gres.status_code not in (200, 201):
+            raise HTTPException(status_code=502, detail={"error": "gateway_approval_failed", "status": gres.status_code, "gateway": gres.text[:200]})
+        approval_id = gres.json()["approval_id"]
+        try:
+            with httpx.Client(timeout=5.0) as client:
+                rres = client.post(
+                    _runtime_url() + f"/v1/runs/{row['trace_id']}/resume",
+                    json={"approval_id": approval_id},
+                )
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=503, detail={"error": "runtime_unreachable", "message": str(exc)[:200]}) from exc
+        if rres.status_code not in (200, 202):
+            raise HTTPException(status_code=502, detail={"error": "runtime_resume_failed", "status": rres.status_code, "runtime": rres.text[:200]})
+        approval.update({"approved_by": body.approver, "gateway_approval_id": approval_id})
+        con.execute(
+            "UPDATE task SET status='calisiyor', approval_json=?, updated_at=? WHERE task_id=?",
+            (json.dumps(approval, ensure_ascii=False), time.time(), row["task_id"]),
+        )
+        con.commit()
+        fresh = con.execute("SELECT * FROM task WHERE task_id=?", (row["task_id"],)).fetchone()
+        task_id_value, trace_value = row["task_id"], row["trace_id"]
+        result = _task_dict(fresh)
+    finally:
+        con.close()
+    threading.Thread(target=_watch_runtime, args=(task_id_value, trace_value), daemon=True).start()
+    return result
+
+
+@app.post("/v1/tasks/{task_id}/deny")
+def deny_task(task_id: str, body: DenyIn, request: Request) -> Any:
+    con = _connect()
+    try:
+        row = con.execute("SELECT * FROM task WHERE task_id=? OR trace_id=?", (task_id, task_id)).fetchone()
+        if row is None or not _can_see(row, request):
+            raise HTTPException(status_code=404, detail={"error": "task_not_found", "task_id": task_id})
+        if row["status"] != "onay_bekliyor":
+            raise HTTPException(status_code=409, detail={"error": "task_not_waiting_for_approval", "status": row["status"]})
+        try:
+            with httpx.Client(timeout=5.0) as client:
+                client.post(_runtime_url() + f"/v1/runs/{row['trace_id']}/cancel")
+        except Exception:  # noqa: BLE001
+            pass
+        approval = json.loads(row["approval_json"] or "{}")
+        approval.update({"denied_by": body.approver, "reason": body.reason or "insan reddetti"})
+        error = f"approval_denied: {body.reason}" if body.reason else "approval_denied"
+        con.execute(
+            "UPDATE task SET status='reddedildi', error=?, approval_json=?, updated_at=? WHERE task_id=?",
+            (error, json.dumps(approval, ensure_ascii=False), time.time(), row["task_id"]),
+        )
+        con.commit()
+        fresh = con.execute("SELECT * FROM task WHERE task_id=?", (row["task_id"],)).fetchone()
+        return _task_dict(fresh)
+    finally:
+        con.close()
+
+
+@app.get("/v1/fleet")
+def fleet(request: Request) -> dict[str, Any]:
+    team = _team_of(request)
+    con = _connect()
+    try:
+        if team is None:
+            rows = con.execute("SELECT status, COUNT(*) AS c, COALESCE(SUM(cost_usd),0) AS cost FROM task GROUP BY status").fetchall()
+        else:
+            rows = con.execute(
+                "SELECT status, COUNT(*) AS c, COALESCE(SUM(cost_usd),0) AS cost FROM task WHERE team=? GROUP BY status",
+                (team,),
+            ).fetchall()
+        counts = {r["status"]: r["c"] for r in rows}
+        return {"team": team, "counts": counts, "total_tasks": sum(counts.values()),
+                "total_cost_usd": round(sum(float(r["cost"]) for r in rows), 6),
+                "active": sum(counts.get(s, 0) for s in ACTIVE)}
+    finally:
+        con.close()
+
+
+@app.get("/v1/tasks/{task_id}/trace")
+def task_trace(task_id: str, request: Request) -> dict[str, Any]:
+    con = _connect()
+    try:
+        row = con.execute("SELECT * FROM task WHERE task_id=? OR trace_id=?", (task_id, task_id)).fetchone()
+        if row is None or not _can_see(row, request):
+            raise HTTPException(status_code=404, detail={"error": "task_not_found", "task_id": task_id})
+        trace_id = row["trace_id"]
+    finally:
+        con.close()
+    try:
+        res = httpx.get(_ops_url() + f"/v1/runs/{trace_id}", timeout=5.0)
+    except Exception as exc:  # noqa: BLE001
+        return {"trace_id": trace_id, "available": False, "error": str(exc)[:200], "spans": []}
+    if res.status_code != 200:
+        return {"trace_id": trace_id, "available": False, "status": res.status_code, "spans": []}
+    data = res.json()
+    return {
+        "trace_id": trace_id, "available": True, "spans": data.get("spans", []),
+        "duration_ms": data.get("duration_ms"), "tokens": data.get("tokens"), "cost_usd": data.get("cost_usd"),
+    }
+
+
+@app.post("/v1/webhooks/{source}", status_code=202)
+async def webhook(source: str, request: Request) -> Any:
+    secret = os.environ.get("WEBHOOK_SECRET", "")
+    if not secret:
+        return JSONResponse(status_code=503, content={"error": "webhook_not_configured"})
+    raw = await request.body()
+    signature = request.headers.get("x-hub-signature-256") or request.headers.get("x-signature") or ""
+    expected = "sha256=" + hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(signature, expected):
+        return JSONResponse(status_code=401, content={"error": "invalid_signature"})
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return JSONResponse(status_code=400, content={"error": "invalid_json"})
+    if not isinstance(payload, dict):
+        return JSONResponse(status_code=400, content={"error": "invalid_payload"})
+    delivery = request.headers.get("x-github-delivery") or request.headers.get("x-jira-webhook-id") or ""
+    request_no = payload.get("request_no") or delivery
+    agent, text = payload.get("agent"), payload.get("input")
+    if not request_no or not agent or not isinstance(text, str):
+        return JSONResponse(status_code=422, content={"error": "request_no_agent_input_required"})
+    task = TaskIn(
+        request_no=str(request_no), agent=str(agent), input=text,
+        caller=payload.get("caller") or {"type": "system", "id": source},
+        environment=str(payload.get("environment") or "pilot"),
+        pilot_group=payload.get("pilot_group"), team=str(payload.get("team") or "webhook"),
+    )
+    res = create_task(task, request)
+    if res.status_code == 200:
+        return res
+    return JSONResponse(status_code=202, content=json.loads(res.body))
