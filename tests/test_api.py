@@ -15,6 +15,8 @@ def _client(tmp_path, monkeypatch):
     monkeypatch.setenv("CATALOG_DIR", str(ROOT.parent / "agent-catalog"))
     monkeypatch.delenv("PLATFORM_API_TOKEN", raising=False)
     monkeypatch.delenv("PLATFORM_API_TOKENS", raising=False)
+    monkeypatch.delenv("TOKEN_EXCHANGE_KEY", raising=False)
+    monkeypatch.delenv("PLATFORM_API_AUDIENCE", raising=False)
     monkeypatch.delenv("TEAM_QUOTAS", raising=False)
     monkeypatch.delenv("WEBHOOK_SECRET", raising=False)
     monkeypatch.delenv("DOCKET_URL", raising=False)
@@ -146,6 +148,63 @@ def test_approve_resumes_and_deny_marks_rejected(tmp_path, monkeypatch):
     assert denied.json()["error"].startswith("approval_denied")
 
 
+def test_concurrent_approve_has_single_winner(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import time as _time
+    client = _client(tmp_path, monkeypatch)
+
+    class Resp:
+        def __init__(self, status, payload):
+            self.status_code = status
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    calls = []
+
+    class SlowClient:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, json=None, headers=None):
+            calls.append(url)
+            _time.sleep(0.15)
+            if url.endswith("/v1/approvals"):
+                return Resp(201, {"approval_id": "apr_one", "trace_id": json["trace_id"]})
+            return Resp(202, {"status": "calisiyor"})
+
+    monkeypatch.setattr(api.httpx, "Client", SlowClient)
+    monkeypatch.setattr(api, "_watch_runtime", lambda *a, **k: None)
+    created = client.post("/v1/tasks", json={"request_no": "ap-race", "agent": "claim-taksit",
+                                             "input": "Bu harcamayı 6 taksite böl"}).json()
+    con = api._connect()
+    approval = {"decision": "approval_required", "tool": "card.taksitlendir",
+                "args": {"harcama": 1000, "taksit": 3}, "args_digest": "sha256:" + "b" * 64}
+    con.execute("UPDATE task SET status='onay_bekliyor', approval_json=? WHERE task_id=?",
+                (json.dumps(approval), created["task_id"]))
+    con.commit()
+    con.close()
+    url = f"/v1/tasks/{created['task_id']}/approve"
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        results = list(ex.map(lambda i: client.post(url, json={"approver": f"user{i}"}), range(2)))
+    codes = sorted(r.status_code for r in results)
+    assert codes == [200, 409], [(r.status_code, r.text) for r in results]
+    loser = next(r for r in results if r.status_code == 409)
+    assert loser.json()["detail"]["error"] == "approval_in_progress"
+    assert sum(u.endswith("/v1/approvals") for u in calls) == 1
+    assert sum(u.endswith("/resume") for u in calls) == 1
+    final = client.get(f"/v1/tasks/{created['task_id']}").json()
+    assert final["status"] == "calisiyor"
+
+
 def test_draft_and_propose_flow(tmp_path, monkeypatch):
     import shutil as _shutil
     from pathlib import Path
@@ -155,6 +214,11 @@ def test_draft_and_propose_flow(tmp_path, monkeypatch):
     monkeypatch.setenv("CATALOG_DIR", str(dst))
     saved = client.post("/v1/agents/claim-triage/draft", json={"prompt": "Kısa ve kanıtlı yanıt ver."}).json()
     assert saved["changed"] == ["prompt.md"] and saved["package_digest"].startswith("sha256:")
+    conflict = client.post("/v1/agents/claim-triage/draft", json={"prompt": "başka", "expected_digest": "sha256:" + "0" * 64})
+    assert conflict.status_code == 409 and conflict.json()["detail"]["error"] == "digest_conflict"
+    refreshed = client.post("/v1/agents/claim-triage/draft",
+                            json={"prompt": "Kısa ve kanıtlı yanıt ver.", "expected_digest": saved["package_digest"]})
+    assert refreshed.status_code == 200 and refreshed.json()["changed"] == ["prompt.md"]
     assert client.post("/v1/agents/claim-triage/propose", json={"branch": "bad..branch", "title": "x"}).status_code == 422
     assert client.post("/v1/agents/claim-triage/propose", json={"branch": "--detach", "title": "x"}).status_code == 422
     # another team cannot publish this owner's package
@@ -168,11 +232,19 @@ def test_draft_and_propose_flow(tmp_path, monkeypatch):
     subprocess.run(["git", "-C", str(dst), "init", "-q"], check=True)
     subprocess.run(["git", "-C", str(dst), "add", "-A"], check=True)
     subprocess.run(["git", "-C", str(dst), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base"], check=True)
+    main_branch = subprocess.run(["git", "-C", str(dst), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True).stdout.strip()
     client.post("/v1/agents/claim-triage/draft", json={"skill_content": "yeni kural"})
     proposed = client.post("/v1/agents/claim-triage/propose", json={"branch": "feat/triage", "title": "Update triage"})
     assert proposed.status_code == 201, proposed.text
     assert proposed.json()["branch"] == "feat/triage" and len(proposed.json()["commit"]) == 40
     assert proposed.json()["pr"] is None  # GitHub env absent -> local branch/commit only
+    assert subprocess.run(["git", "-C", str(dst), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True).stdout.strip() == main_branch
+    assert subprocess.run(["git", "-C", str(dst), "rev-parse", "feat/triage"], capture_output=True, text=True).stdout.strip() == proposed.json()["commit"]
+    content = subprocess.run(["git", "-C", str(dst), "show", "feat/triage:agents/claim-triage/skills/claim-read/SKILL.md"],
+                             capture_output=True, text=True).stdout
+    assert "yeni kural" in content
+    assert len([line for line in subprocess.run(["git", "-C", str(dst), "worktree", "list", "--porcelain"],
+                                                capture_output=True, text=True).stdout.splitlines() if line.startswith("worktree ")]) == 1
 
 
 def test_self_service_eval_endpoint(tmp_path, monkeypatch):
@@ -210,6 +282,46 @@ def test_rfc8693_token_exchange_and_verify(tmp_path, monkeypatch):
     claims = client.post("/v1/tokens/verify", json={"token": token}, headers={"Authorization": "Bearer tok-a"}).json()["claims"]
     assert claims["team"] == "claims-a" and claims["aud"] == "agent-gateway" and claims["agent"] == "claim-triage"
     assert claims["act"] == {"sub": "platform-api"}
+
+
+def test_exchanged_jwt_is_accepted_as_bearer_and_scoped(tmp_path, monkeypatch):
+    client = _client(tmp_path, monkeypatch)
+    monkeypatch.setenv("PLATFORM_API_TOKENS", json.dumps({"tok-a": {"team": "claims-a"}}))
+    monkeypatch.setenv("TOKEN_EXCHANGE_KEY", "exchange-secret")
+
+    def exchange(audience="platform-api", scope="tasks:create", agent="claim-triage"):
+        res = client.post("/v1/tokens/exchange", json={
+            "subject_token": "tok-a", "audience": audience, "scope": scope, "agent": agent,
+        })
+        assert res.status_code == 200, res.text
+        return res.json()["access_token"]
+
+    token = exchange()
+    headers = {"Authorization": f"Bearer {token}"}
+    created = client.post("/v1/tasks", json={"request_no": "jwt-1", "agent": "claim-triage",
+                                             "input": "ekstre borcu", "caller": {"type": "employee", "id": "spoof"}},
+                          headers=headers)
+    assert created.status_code == 201, created.text
+    assert created.json()["team"] == "claims-a"
+    assert created.json()["caller"] == {"type": "on_behalf", "id": "team:claims-a",
+                                        "act": {"sub": "platform-api"}, "agent": "claim-triage"}
+    assert client.get("/v1/tasks", headers=headers).json()["total"] == 1
+    assert client.post("/v1/tasks", json={"request_no": "jwt-2", "agent": "claim-taksit", "input": "x"},
+                       headers=headers).status_code == 403
+    no_scope = exchange(scope="tools:call")
+    denied_scope = client.post("/v1/tasks", json={"request_no": "jwt-3", "agent": "claim-triage", "input": "x"},
+                               headers={"Authorization": f"Bearer {no_scope}"})
+    assert denied_scope.status_code == 403 and denied_scope.json()["detail"]["error"] == "insufficient_scope"
+    wrong_aud = exchange(audience="agent-gateway")
+    assert client.post("/v1/tasks", json={"request_no": "jwt-4", "agent": "claim-triage", "input": "x"},
+                       headers={"Authorization": f"Bearer {wrong_aud}"}).status_code == 401
+    expired = api._jwt_sign({"iss": "platform-api", "sub": "team:claims-a", "aud": "platform-api",
+                             "team": "claims-a", "scope": "tasks:create", "exp": int(__import__("time").time()) - 5},
+                            "exchange-secret")
+    assert client.post("/v1/tasks", json={"request_no": "jwt-5", "agent": "claim-triage", "input": "x"},
+                       headers={"Authorization": f"Bearer {expired}"}).status_code == 401
+    # static service tokens keep working alongside JWT bearer support
+    assert client.get("/v1/tasks", headers={"Authorization": "Bearer tok-a"}).json()["total"] == 1
 
 
 def test_a2a_cycle_and_depth_are_rejected(tmp_path, monkeypatch):

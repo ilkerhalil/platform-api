@@ -8,6 +8,7 @@ runtime in turn talks only to agent-gateway.  The console calls this API only.
 from __future__ import annotations
 
 import base64
+import fcntl
 import hashlib
 import hmac
 import json
@@ -21,8 +22,9 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -351,27 +353,65 @@ def _run_worker(task_id: str, trace_id: str, payload: dict[str, Any]) -> None:
 @app.middleware("http")
 async def _token_gate(request: Request, call_next: Any) -> Any:
     request.state.team = None
+    request.state.token_claims = None
     if not request.url.path.startswith("/v1") or request.method == "OPTIONS" or request.url.path.startswith("/v1/webhooks/") or request.url.path == "/v1/tokens/exchange":
         return await call_next(request)
+    auth = request.headers.get("authorization", "")
+    token = auth[7:] if auth.startswith("Bearer ") else ""
     tokens_raw = os.environ.get("PLATFORM_API_TOKENS", "")
+    static_token = os.environ.get("PLATFORM_API_TOKEN", "")
+    tokens: dict[str, Any] = {}
     if tokens_raw:
         try:
-            tokens = json.loads(tokens_raw)
+            loaded = json.loads(tokens_raw)
         except ValueError:
             return JSONResponse(status_code=503, content={"error": "invalid_tokens_config"})
-        auth = request.headers.get("authorization", "")
-        token = auth[7:] if auth.startswith("Bearer ") else ""
+        if isinstance(loaded, dict):
+            tokens = loaded
+    if token and token in tokens:
         spec = tokens.get(token)
         if not isinstance(spec, dict) or not spec.get("team"):
             return JSONResponse(status_code=401, content={"error": "unauthorized"})
         request.state.team = str(spec["team"])
         return await call_next(request)
-    token = os.environ.get("PLATFORM_API_TOKEN", "")
-    if token and request.headers.get("authorization") != f"Bearer {token}":
-        return JSONResponse(status_code=401, content={"error": "unauthorized"})
-    if token:
+    if static_token and hmac.compare_digest(token, static_token):
         request.state.team = "default"
+        return await call_next(request)
+    if token and os.environ.get("TOKEN_EXCHANGE_KEY"):
+        try:
+            claims = _verify_exchange_jwt(token)
+        except HTTPException:
+            return JSONResponse(status_code=401, content={"error": "unauthorized"})
+        request.state.token_claims = claims
+        request.state.team = claims.get("team")
+        return await call_next(request)
+    if tokens_raw or static_token or os.environ.get("TOKEN_EXCHANGE_KEY"):
+        return JSONResponse(status_code=401, content={"error": "unauthorized"})
     return await call_next(request)
+
+
+def _verify_exchange_jwt(token: str) -> dict[str, Any]:
+    key = os.environ.get("TOKEN_EXCHANGE_KEY", "")
+    if not key:
+        raise HTTPException(status_code=401, detail={"error": "invalid_token"})
+    try:
+        header_b64 = token.split(".")[0]
+        header = json.loads(base64.urlsafe_b64decode(header_b64 + "=" * (-len(header_b64) % 4)))
+        if header.get("alg") != "HS256":
+            raise ValueError("unsupported alg")
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=401, detail={"error": "invalid_token", "message": str(exc)[:120]}) from exc
+    claims = _jwt_verify(token, key)
+    if claims.get("iss") != "platform-api":
+        raise HTTPException(status_code=401, detail={"error": "invalid_token", "message": "issuer"})
+    expected_aud = os.environ.get("PLATFORM_API_AUDIENCE", "platform-api")
+    aud = claims.get("aud")
+    audiences = aud if isinstance(aud, list) else [aud]
+    if expected_aud not in audiences:
+        raise HTTPException(status_code=401, detail={"error": "invalid_audience", "expected": expected_aud})
+    if not claims.get("team"):
+        raise HTTPException(status_code=401, detail={"error": "invalid_token", "message": "team claim missing"})
+    return claims
 
 
 @app.get("/healthz")
@@ -379,10 +419,23 @@ def healthz() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@contextmanager
+def _repo_lock(repo: str) -> Iterator[None]:
+    """Serialize catalog writes/proposes across threads/processes (advisory flock)."""
+    path = os.path.join(repo, ".catalog.lock")
+    with open(path, "a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 class DraftIn(BaseModel):
     prompt: str | None = None
     skill_content: str | None = None
     skill_name: str | None = None
+    expected_digest: str | None = None
 
 
 @app.post("/v1/agents/{agent}/draft")
@@ -395,27 +448,38 @@ def save_draft(agent: str, body: DraftIn, request: Request) -> dict[str, Any]:
     team = _team_of(request)
     if team is not None and team != package["owner"]:
         raise HTTPException(status_code=403, detail={"error": "team_scope_denied", "owner": package["owner"]})
+    repo = os.path.dirname(os.path.abspath(_catalog_dir()))
     root = os.path.abspath(os.path.join(_catalog_dir(), agent))
-    changed: list[str] = []
-    if body.prompt is not None:
-        prompt_path = os.path.join(root, "prompt.md")
-        with open(prompt_path, "w", encoding="utf-8") as fh:
-            fh.write(body.prompt)
-        changed.append("prompt.md")
-    if body.skill_content is not None:
-        skills = package.get("skills") or []
-        target = body.skill_name or (skills[0]["name"] if skills else "")
-        if not target or not any(s["name"] == target for s in skills):
-            raise HTTPException(status_code=404, detail={"error": "skill_not_found", "skill": target})
-        skill_path = os.path.join(root, "skills", target, "SKILL.md")
-        with open(skill_path, "w", encoding="utf-8") as fh:
-            fh.write(body.skill_content)
-        changed.append(f"skills/{target}/SKILL.md")
-    if not changed:
-        raise HTTPException(status_code=422, detail={"error": "no_draft_fields"})
-    updated = load_package(_catalog_dir(), agent)
+    with _repo_lock(repo):
+        package = load_package(_catalog_dir(), agent)
+        team = _team_of(request)
+        if team is not None and team != package["owner"]:
+            raise HTTPException(status_code=403, detail={"error": "team_scope_denied", "owner": package["owner"]})
+        if body.expected_digest is not None and body.expected_digest != package["package_digest"]:
+            raise HTTPException(status_code=409, detail={
+                "error": "digest_conflict", "expected": body.expected_digest,
+                "current": package["package_digest"], "hint": "reload the package and re-apply your draft",
+            })
+        changed: list[str] = []
+        if body.prompt is not None:
+            prompt_path = os.path.join(root, "prompt.md")
+            with open(prompt_path, "w", encoding="utf-8") as fh:
+                fh.write(body.prompt)
+            changed.append("prompt.md")
+        if body.skill_content is not None:
+            skills = package.get("skills") or []
+            target = body.skill_name or (skills[0]["name"] if skills else "")
+            if not target or not any(s["name"] == target for s in skills):
+                raise HTTPException(status_code=404, detail={"error": "skill_not_found", "skill": target})
+            skill_path = os.path.join(root, "skills", target, "SKILL.md")
+            with open(skill_path, "w", encoding="utf-8") as fh:
+                fh.write(body.skill_content)
+            changed.append(f"skills/{target}/SKILL.md")
+        if not changed:
+            raise HTTPException(status_code=422, detail={"error": "no_draft_fields"})
+        updated = load_package(_catalog_dir(), agent)
     return {"agent": agent, "changed": changed, "package_digest": updated["package_digest"],
-            "evals_digest": updated["evals_digest"], "next": "run eval with --package-digest and publish"}
+            "evals_digest": updated["evals_digest"], "next": "POST /eval then /publish"}
 
 
 class ProposeIn(BaseModel):
@@ -423,6 +487,51 @@ class ProposeIn(BaseModel):
     title: str = Field(min_length=1, max_length=120)
     body: str | None = None
     base: str = "main"
+    expected_digest: str | None = None
+
+
+def _propose_commit(repo: str, catalog_dir: str, agent: str, branch: str, title: str,
+                    github_repo: str, token: str) -> str:
+    """Commit the draft on a fresh branch in a throwaway worktree; never touches the main checkout."""
+    wt = tempfile.mkdtemp(prefix="aplat-propose-")
+    os.rmdir(wt)
+
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(list(args), capture_output=True, text=True)
+
+    try:
+        added = run("git", "-C", repo, "worktree", "add", "--detach", wt, "HEAD")
+        if added.returncode != 0:
+            raise HTTPException(status_code=409, detail={"error": "worktree_create_failed", "detail": added.stderr[-300:]})
+        src = os.path.join(catalog_dir, agent)
+        dst = os.path.join(wt, "agents", agent)
+        if os.path.isdir(src):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copytree(src, dst, dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"))
+        checkout = run("git", "-C", wt, "checkout", "-b", branch)
+        if checkout.returncode != 0:
+            raise HTTPException(status_code=409, detail={"error": "branch_create_failed", "detail": checkout.stderr[-300:]})
+        staged = run("git", "-C", wt, "add", os.path.join("agents", agent))
+        if staged.returncode != 0:
+            raise HTTPException(status_code=500, detail={"error": "add_failed", "detail": staged.stderr[-300:]})
+        if run("git", "-C", wt, "diff", "--cached", "--quiet").returncode == 0:
+            raise HTTPException(status_code=409, detail={"error": "no_changes_to_propose"})
+        commit = run("git", "-C", wt, "-c", "user.name=agent-platform", "-c", "user.email=agent-platform@local",
+                     "commit", "-m", title)
+        if commit.returncode != 0:
+            raise HTTPException(status_code=500, detail={"error": "commit_failed", "detail": commit.stderr[-300:]})
+        commit_sha = run("git", "-C", wt, "rev-parse", "HEAD").stdout.strip()
+        if github_repo and token:
+            push = run("git", "-C", wt, "-c", "credential.helper=", "push",
+                       f"https://x-access-token:{token}@github.com/{github_repo}.git",
+                       f"HEAD:refs/heads/{branch}")
+            if push.returncode != 0:
+                raise HTTPException(status_code=502, detail={"error": "push_failed", "detail": push.stderr[-300:]})
+        return commit_sha
+    finally:
+        run("git", "-C", repo, "worktree", "remove", "--force", wt)
+        shutil.rmtree(wt, ignore_errors=True)
 
 
 @app.post("/v1/agents/{agent}/propose", status_code=201)
@@ -435,36 +544,25 @@ def propose_draft(agent: str, body: ProposeIn, request: Request) -> dict[str, An
     if team is not None and team != package["owner"]:
         raise HTTPException(status_code=403, detail={"error": "team_scope_denied", "owner": package["owner"]})
     repo = os.path.dirname(os.path.abspath(_catalog_dir()))
-
-    def git(*args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
-
-    if not os.path.isdir(os.path.join(repo, ".git")):
-        raise HTTPException(status_code=409, detail={"error": "catalog_not_a_git_repo"})
-    if git("rev-parse", "--verify", body.branch).returncode == 0:
-        raise HTTPException(status_code=409, detail={"error": "branch_exists", "branch": body.branch})
-    checkout = git("checkout", "-b", body.branch)
-    if checkout.returncode != 0:
-        raise HTTPException(status_code=409, detail={"error": "branch_create_failed", "detail": checkout.stderr[-300:]})
-    git("add", os.path.join("agents", agent))
-    diff = git("diff", "--cached", "--quiet")
-    if diff.returncode == 0:
-        raise HTTPException(status_code=409, detail={"error": "no_changes_to_propose"})
-    commit = git("-c", "user.name=agent-platform", "-c", "user.email=agent-platform@local", "commit", "-m", body.title)
-    if commit.returncode != 0:
-        raise HTTPException(status_code=500, detail={"error": "commit_failed", "detail": commit.stderr[-300:]})
-    commit_sha = git("rev-parse", "HEAD").stdout.strip()
-    result: dict[str, Any] = {"agent": agent, "branch": body.branch, "commit": commit_sha, "pr": None}
     github_repo = os.environ.get("GITHUB_REPO", "")
     token = os.environ.get("GITHUB_TOKEN", "")
+    with _repo_lock(repo):
+        package = load_package(_catalog_dir(), agent)
+        team = _team_of(request)
+        if team is not None and team != package["owner"]:
+            raise HTTPException(status_code=403, detail={"error": "team_scope_denied", "owner": package["owner"]})
+        if body.expected_digest is not None and body.expected_digest != package["package_digest"]:
+            raise HTTPException(status_code=409, detail={"error": "digest_conflict", "expected": body.expected_digest,
+                                                        "current": package["package_digest"]})
+        if not os.path.isdir(os.path.join(repo, ".git")):
+            raise HTTPException(status_code=409, detail={"error": "catalog_not_a_git_repo"})
+        exists = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", f"refs/heads/{body.branch}"],
+                                capture_output=True, text=True)
+        if exists.returncode == 0:
+            raise HTTPException(status_code=409, detail={"error": "branch_exists", "branch": body.branch})
+        commit_sha = _propose_commit(repo, _catalog_dir(), agent, body.branch, body.title, github_repo, token)
+    result: dict[str, Any] = {"agent": agent, "branch": body.branch, "commit": commit_sha, "pr": None}
     if github_repo and token:
-        push = subprocess.run(
-            ["git", "-C", repo, "-c", "credential.helper=", "push",
-             f"https://x-access-token:{token}@github.com/{github_repo}.git", f"HEAD:refs/heads/{body.branch}"],
-            capture_output=True, text=True,
-        )
-        if push.returncode != 0:
-            raise HTTPException(status_code=502, detail={"error": "push_failed", "detail": push.stderr[-300:]})
         try:
             res = httpx.post(
                 f"https://api.github.com/repos/{github_repo}/pulls",
@@ -629,6 +727,16 @@ def publish_agent(agent: str, body: PublishIn, request: Request) -> dict[str, An
 
 @app.post("/v1/tasks")
 def create_task(body: TaskIn, request: Request) -> Any:
+    claims = getattr(request.state, "token_claims", None) or {}
+    if claims.get("agent") and claims["agent"] != body.agent:
+        raise HTTPException(status_code=403, detail={"error": "agent_scope_denied", "agent": claims["agent"]})
+    scopes = str(claims.get("scope") or "").split()
+    if scopes and not any(s in {"tasks:create", "tasks:*", "*"} for s in scopes):
+        raise HTTPException(status_code=403, detail={"error": "insufficient_scope", "required": "tasks:create"})
+    if claims:
+        body = body.model_copy(update={"caller": {
+            "type": "on_behalf", "id": claims.get("sub"), "act": claims.get("act"), "agent": claims.get("agent"),
+        }})
     team = _team_of(request) or body.team
     con = _connect()
     try:
@@ -778,51 +886,75 @@ def approve_task(task_id: str, body: ApproveIn, request: Request) -> Any:
         row = con.execute("SELECT * FROM task WHERE task_id=? OR trace_id=?", (task_id, task_id)).fetchone()
         if row is None or not _can_see(row, request):
             raise HTTPException(status_code=404, detail={"error": "task_not_found", "task_id": task_id})
+        if row["status"] == "onaylaniyor":
+            raise HTTPException(status_code=409, detail={"error": "approval_in_progress"})
         if row["status"] != "onay_bekliyor":
             raise HTTPException(status_code=409, detail={"error": "task_not_waiting_for_approval", "status": row["status"]})
+        claimed = con.execute(
+            "UPDATE task SET status='onaylaniyor', updated_at=? WHERE task_id=? AND status='onay_bekliyor'",
+            (time.time(), row["task_id"]),
+        ).rowcount
+        con.commit()
+        if claimed != 1:
+            raise HTTPException(status_code=409, detail={"error": "approval_in_progress"})
         approval = json.loads(row["approval_json"] or "{}")
         if not approval.get("tool"):
+            con.execute("UPDATE task SET status='onay_bekliyor' WHERE task_id=? AND status='onaylaniyor'", (row["task_id"],))
+            con.commit()
             raise HTTPException(status_code=409, detail={"error": "approval_missing_tool"})
-        docket_approval_id = _docket_runtime_approval(row, approval, body.approver, "approve")
-        gateway_body: dict[str, Any] = {
-            "trace_id": row["trace_id"], "tool": approval["tool"],
-            "args": approval.get("args") or {}, "approved_by": body.approver, "single_use": True,
-        }
-        if docket_approval_id:
-            gateway_body["docket_approval_id"] = docket_approval_id
+
+        def release_claim() -> None:
+            con.execute("UPDATE task SET status='onay_bekliyor', updated_at=? WHERE task_id=? AND status='onaylaniyor'",
+                        (time.time(), row["task_id"]))
+            con.commit()
+
         try:
-            with httpx.Client(timeout=5.0) as client:
-                gres = client.post(
-                    _gateway_url() + "/v1/approvals",
-                    json=gateway_body,
-                    headers=_gateway_headers(),
-                )
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(status_code=503, detail={"error": "gateway_unreachable", "message": str(exc)[:200]}) from exc
-        if gres.status_code not in (200, 201):
-            raise HTTPException(status_code=502, detail={"error": "gateway_approval_failed", "status": gres.status_code, "gateway": gres.text[:200]})
-        approval_id = gres.json()["approval_id"]
-        try:
-            with httpx.Client(timeout=5.0) as client:
-                rres = client.post(
-                    _runtime_url() + f"/v1/runs/{row['trace_id']}/resume",
-                    json={"approval_id": approval_id},
-                )
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(status_code=503, detail={"error": "runtime_unreachable", "message": str(exc)[:200]}) from exc
-        if rres.status_code not in (200, 202):
-            raise HTTPException(status_code=502, detail={"error": "runtime_resume_failed", "status": rres.status_code, "runtime": rres.text[:200]})
-        approval.update({"approved_by": body.approver, "gateway_approval_id": approval_id})
-        if docket_approval_id:
-            approval["docket_approval_id"] = docket_approval_id
-        con.execute(
-            "UPDATE task SET status='calisiyor', approval_json=?, updated_at=? WHERE task_id=?",
-            (json.dumps(approval, ensure_ascii=False), time.time(), row["task_id"]),
-        )
-        con.commit()
-        fresh = con.execute("SELECT * FROM task WHERE task_id=?", (row["task_id"],)).fetchone()
-        task_id_value, trace_value = row["task_id"], row["trace_id"]
-        result = _task_dict(fresh)
+            docket_approval_id = _docket_runtime_approval(row, approval, body.approver, "approve")
+            gateway_body: dict[str, Any] = {
+                "trace_id": row["trace_id"], "tool": approval["tool"],
+                "args": approval.get("args") or {}, "approved_by": body.approver, "single_use": True,
+            }
+            if docket_approval_id:
+                gateway_body["docket_approval_id"] = docket_approval_id
+            try:
+                with httpx.Client(timeout=5.0) as client:
+                    gres = client.post(
+                        _gateway_url() + "/v1/approvals",
+                        json=gateway_body,
+                        headers=_gateway_headers(),
+                    )
+            except Exception as exc:  # noqa: BLE001
+                raise HTTPException(status_code=503, detail={"error": "gateway_unreachable", "message": str(exc)[:200]}) from exc
+            if gres.status_code not in (200, 201):
+                raise HTTPException(status_code=502, detail={"error": "gateway_approval_failed", "status": gres.status_code, "gateway": gres.text[:200]})
+            approval_id = gres.json()["approval_id"]
+            try:
+                with httpx.Client(timeout=5.0) as client:
+                    rres = client.post(
+                        _runtime_url() + f"/v1/runs/{row['trace_id']}/resume",
+                        json={"approval_id": approval_id},
+                    )
+            except Exception as exc:  # noqa: BLE001
+                raise HTTPException(status_code=503, detail={"error": "runtime_unreachable", "message": str(exc)[:200]}) from exc
+            if rres.status_code not in (200, 202):
+                raise HTTPException(status_code=502, detail={"error": "runtime_resume_failed", "status": rres.status_code, "runtime": rres.text[:200]})
+            approval.update({"approved_by": body.approver, "gateway_approval_id": approval_id})
+            if docket_approval_id:
+                approval["docket_approval_id"] = docket_approval_id
+            con.execute(
+                "UPDATE task SET status='calisiyor', approval_json=?, updated_at=? WHERE task_id=?",
+                (json.dumps(approval, ensure_ascii=False), time.time(), row["task_id"]),
+            )
+            con.commit()
+            fresh = con.execute("SELECT * FROM task WHERE task_id=?", (row["task_id"],)).fetchone()
+            task_id_value, trace_value = row["task_id"], row["trace_id"]
+            result = _task_dict(fresh)
+        except HTTPException:
+            release_claim()
+            raise
+        except Exception:
+            release_claim()
+            raise
     finally:
         con.close()
     threading.Thread(target=_watch_runtime, args=(task_id_value, trace_value), daemon=True).start()
@@ -836,8 +968,17 @@ def deny_task(task_id: str, body: DenyIn, request: Request) -> Any:
         row = con.execute("SELECT * FROM task WHERE task_id=? OR trace_id=?", (task_id, task_id)).fetchone()
         if row is None or not _can_see(row, request):
             raise HTTPException(status_code=404, detail={"error": "task_not_found", "task_id": task_id})
+        if row["status"] == "onaylaniyor":
+            raise HTTPException(status_code=409, detail={"error": "approval_in_progress"})
         if row["status"] != "onay_bekliyor":
             raise HTTPException(status_code=409, detail={"error": "task_not_waiting_for_approval", "status": row["status"]})
+        claimed = con.execute(
+            "UPDATE task SET status='onaylaniyor', updated_at=? WHERE task_id=? AND status='onay_bekliyor'",
+            (time.time(), row["task_id"]),
+        ).rowcount
+        con.commit()
+        if claimed != 1:
+            raise HTTPException(status_code=409, detail={"error": "approval_in_progress"})
         try:
             with httpx.Client(timeout=5.0) as client:
                 client.post(_runtime_url() + f"/v1/runs/{row['trace_id']}/cancel")
