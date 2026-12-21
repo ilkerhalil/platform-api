@@ -33,6 +33,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from agent_catalog.evals import docket_manifest, export_evals
+from agent_catalog.flow import FlowError, list_flows, load_flow
 from agent_catalog.package import PackageError, load_package
 
 app = FastAPI(title="platform-api", version="0.1.0")
@@ -88,7 +89,9 @@ def _connect() -> sqlite3.Connection:
             updated_at REAL NOT NULL,
             team TEXT,
             parent_trace_id TEXT,
-            chain_json TEXT
+            chain_json TEXT,
+            flow_name TEXT,
+            flow_steps_json TEXT
         );
         CREATE TABLE IF NOT EXISTS promotion (
             promotion_id TEXT PRIMARY KEY,
@@ -119,6 +122,10 @@ def _connect() -> sqlite3.Connection:
         con.execute("ALTER TABLE task ADD COLUMN parent_trace_id TEXT")
     if "chain_json" not in columns:
         con.execute("ALTER TABLE task ADD COLUMN chain_json TEXT")
+    if "flow_name" not in columns:
+        con.execute("ALTER TABLE task ADD COLUMN flow_name TEXT")
+    if "flow_steps_json" not in columns:
+        con.execute("ALTER TABLE task ADD COLUMN flow_steps_json TEXT")
     return con
 
 
@@ -180,6 +187,8 @@ def _task_dict(row: sqlite3.Row, replayed: bool | None = None) -> dict[str, Any]
         "a2a_state": A2A_STATE.get(row["status"], "FAILED"),
         "parent_trace_id": row["parent_trace_id"] if "parent_trace_id" in row.keys() else None,
         "chain": json.loads(row["chain_json"]) if "chain_json" in row.keys() and row["chain_json"] else [row["agent"]],
+        "flow_name": row["flow_name"] if "flow_name" in row.keys() else None,
+        "flow_steps": (json.loads(row["flow_steps_json"]) if "flow_steps_json" in row.keys() and row["flow_steps_json"] else []),
         "result": row["result"],
         "error": row["error"],
         "steps": row["steps"],
@@ -958,19 +967,8 @@ def reject_promotion(promotion_id: str, body: PromotionDecisionIn, request: Requ
         con.close()
 
 
-@app.post("/v1/tasks")
-def create_task(body: TaskIn, request: Request) -> Any:
-    claims = getattr(request.state, "token_claims", None) or {}
-    if claims.get("agent") and claims["agent"] != body.agent:
-        raise HTTPException(status_code=403, detail={"error": "agent_scope_denied", "agent": claims["agent"]})
-    scopes = str(claims.get("scope") or "").split()
-    if scopes and not any(s in {"tasks:create", "tasks:*", "*"} for s in scopes):
-        raise HTTPException(status_code=403, detail={"error": "insufficient_scope", "required": "tasks:create"})
-    if claims:
-        body = body.model_copy(update={"caller": {
-            "type": "on_behalf", "id": claims.get("sub"), "act": claims.get("act"), "agent": claims.get("agent"),
-        }})
-    team = _team_of(request) or body.team
+def _submit_task(body: TaskIn, team: str | None) -> JSONResponse:
+    """Create one task row (idempotent on request_no) and start its runtime worker."""
     con = _connect()
     try:
         existing = con.execute("SELECT * FROM task WHERE request_no=?", (body.request_no,)).fetchone()
@@ -1050,6 +1048,241 @@ def create_task(body: TaskIn, request: Request) -> Any:
     }
     threading.Thread(target=_run_worker, args=(trace_id, trace_id, payload), daemon=True).start()
     return JSONResponse(status_code=201, content=_task_dict(row, replayed=False))
+
+
+@app.post("/v1/tasks")
+def create_task(body: TaskIn, request: Request) -> Any:
+    claims = getattr(request.state, "token_claims", None) or {}
+    if claims.get("agent") and claims["agent"] != body.agent:
+        raise HTTPException(status_code=403, detail={"error": "agent_scope_denied", "agent": claims["agent"]})
+    scopes = str(claims.get("scope") or "").split()
+    if scopes and not any(s in {"tasks:create", "tasks:*", "*"} for s in scopes):
+        raise HTTPException(status_code=403, detail={"error": "insufficient_scope", "required": "tasks:create"})
+    if claims:
+        body = body.model_copy(update={"caller": {
+            "type": "on_behalf", "id": claims.get("sub"), "act": claims.get("act"), "agent": claims.get("agent"),
+        }})
+    return _submit_task(body, _team_of(request) or body.team)
+
+
+class FlowRunIn(BaseModel):
+    request_no: str
+    input: str
+    caller: dict[str, Any] = Field(default_factory=lambda: {"type": "employee", "id": "anonymous"})
+    environment: str = "pilot"
+    pilot_group: str | None = None
+
+
+FLOW_TERMINAL = {"tamamlandi", "basarisiz", "durduruldu", "iptal_edildi", "reddedildi"}
+
+
+def _render_flow_input(template: str, original: str, prev: str, results: dict[str, str]) -> str:
+    text = template.replace("{{input}}", original).replace("{{prev}}", prev)
+    for step_id, value in results.items():
+        text = text.replace("{{steps." + step_id + "}}", value or "")
+    return text
+
+
+def _ops_flow_status(trace_id: str, status: str) -> None:
+    try:
+        with httpx.Client(timeout=3.0) as client:
+            client.post(_ops_url() + f"/v1/runs/{trace_id}:status", json={"status": status})
+    except Exception:  # noqa: BLE001 - observability must not fail the flow
+        pass
+
+
+def _flow_worker(flow_task_id: str, trace_id: str, flow: dict[str, Any], body: dict[str, Any],
+                 team: str | None) -> None:
+    steps = {s["id"]: s for s in flow["steps"]}
+    records: list[dict[str, Any]] = []
+    results: dict[str, str] = {}
+    current = flow["start"]
+    prev = ""
+    status: str | None = None
+    result: str | None = None
+    error: str | None = None
+    run_steps = 0
+
+    def save_steps() -> None:
+        _update(flow_task_id, flow_steps_json=json.dumps(records, ensure_ascii=False))
+
+    while current != "end":
+        if run_steps >= flow["max_steps"]:
+            status, error = "basarisiz", "flow_max_steps_exceeded"
+            break
+        con = _connect()
+        parent = con.execute("SELECT status FROM task WHERE task_id=?", (flow_task_id,)).fetchone()
+        con.close()
+        if parent and parent["status"] == "iptal_edildi":
+            status, error = "iptal_edildi", "flow_cancelled"
+            break
+        step = steps[current]
+        rendered = _render_flow_input(step["input"], body["input"], prev, results)
+        child_request = f"{flow_task_id}:{step['id']}:{run_steps}"
+        try:
+            response = _submit_task(TaskIn(
+                request_no=child_request, agent=step["agent"], input=rendered,
+                caller=body["caller"], environment=body["environment"],
+                pilot_group=body["pilot_group"], parent_trace_id=trace_id,
+            ), team)
+            child = json.loads(response.body) if isinstance(response, JSONResponse) else response
+        except Exception as exc:  # noqa: BLE001
+            records.append({"id": step["id"], "agent": step["agent"], "status": "basarisiz",
+                            "task_id": None, "trace_id": None, "result": None, "error": str(exc)[:200]})
+            save_steps()
+            status, error = "basarisiz", f"flow_step_start_failed:{step['id']}"
+            break
+        child_id, child_trace = child["task_id"], child["trace_id"]
+        record = {"id": step["id"], "agent": step["agent"], "status": "calisiyor",
+                  "task_id": child_id, "trace_id": child_trace, "result": None, "error": None}
+        records.append(record)
+        save_steps()
+
+        child_row = None
+        cancelled = False
+        step_deadline = time.time() + 120
+        while time.time() < step_deadline:
+            con = _connect()
+            parent = con.execute("SELECT status FROM task WHERE task_id=?", (flow_task_id,)).fetchone()
+            child_row = con.execute("SELECT * FROM task WHERE task_id=?", (child_id,)).fetchone()
+            con.close()
+            if parent and parent["status"] == "iptal_edildi":
+                try:
+                    with httpx.Client(timeout=3.0) as client:
+                        client.post(_runtime_url() + f"/v1/runs/{child_trace}/cancel")
+                except Exception:  # noqa: BLE001
+                    pass
+                _update(child_id, status="iptal_edildi", error="flow_cancelled")
+                record.update(status="iptal_edildi", error="flow_cancelled")
+                cancelled = True
+                break
+            if child_row and child_row["status"] in FLOW_TERMINAL:
+                break
+            time.sleep(0.05)
+        if cancelled:
+            save_steps()
+            status, error = "iptal_edildi", "flow_cancelled"
+            break
+        if child_row is None or child_row["status"] not in FLOW_TERMINAL:
+            record.update(status="basarisiz", error="flow_step_timeout")
+            save_steps()
+            status, error = "basarisiz", f"flow_step_timeout:{step['id']}"
+            break
+        child_status = child_row["status"]
+        child_result = child_row["result"]
+        record.update(status=child_status, result=child_result, error=child_row["error"])
+        save_steps()
+        run_steps += 1
+        if child_status == "tamamlandi":
+            results[step["id"]] = child_result or ""
+            prev = child_result or ""
+            current = step["on_success"]
+            if current == "end":
+                status, result = "tamamlandi", child_result
+                break
+        else:
+            if child_status == "iptal_edildi":
+                status, error = "iptal_edildi", child_row["error"] or "step_cancelled"
+                break
+            target = step["on_failure"]
+            if target == "end":
+                status = "basarisiz"
+                error = child_row["error"] or f"step_{step['id']}_{child_status}"
+                break
+            current = target
+
+    if status is None:
+        status, error = "basarisiz", error or "flow_failed"
+    _update(flow_task_id, status=status, result=result, error=error, steps=run_steps,
+            flow_steps_json=json.dumps(records, ensure_ascii=False))
+    _ops_flow_status(trace_id, status)
+
+
+@app.get("/v1/flows")
+def list_flow_definitions(request: Request) -> dict[str, Any]:
+    team = _team_of(request)
+    try:
+        flows = list_flows(_catalog_dir())
+    except FlowError as exc:
+        raise HTTPException(status_code=500, detail={"error": "flow_invalid", "message": str(exc)}) from exc
+    if team is not None:
+        flows = [f for f in flows if f["owner"] == team]
+    return {"flows": [
+        {"name": f["name"], "entry_agent": f["entry_agent"], "owner": f["owner"], "start": f["start"],
+         "max_steps": f["max_steps"], "steps": f["steps"]}
+        for f in flows
+    ], "total": len(flows)}
+
+
+@app.post("/v1/flows/{flow_name}/run", status_code=202)
+def run_flow(flow_name: str, body: FlowRunIn, request: Request) -> Any:
+    claims = getattr(request.state, "token_claims", None) or {}
+    team = _team_of(request)
+    try:
+        flow = load_flow(_catalog_dir(), flow_name)
+    except FlowError as exc:
+        raise HTTPException(status_code=404, detail={"error": "flow_not_found", "message": str(exc)}) from exc
+    if team is not None and team != flow["owner"]:
+        raise HTTPException(status_code=403, detail={"error": "team_scope_denied", "owner": flow["owner"]})
+    if claims.get("agent") and claims["agent"] not in {s["agent"] for s in flow["steps"]}:
+        raise HTTPException(status_code=403, detail={"error": "agent_scope_denied", "agent": claims["agent"]})
+    caller = body.caller
+    if claims:
+        caller = {"type": "on_behalf", "id": claims.get("sub"), "act": claims.get("act"), "agent": claims.get("agent")}
+    con = _connect()
+    try:
+        existing = con.execute("SELECT * FROM task WHERE request_no=?", (body.request_no,)).fetchone()
+        if existing:
+            if team is not None and (existing["team"] or None) != team:
+                raise HTTPException(status_code=409, detail={"error": "request_no_conflict"})
+            return JSONResponse(status_code=200, content=_task_dict(existing, replayed=True))
+        quotas_raw = os.environ.get("TEAM_QUOTAS", "")
+        if quotas_raw and team:
+            try:
+                quota = int(json.loads(quotas_raw).get(team, 0) or 0)
+            except (ValueError, AttributeError, TypeError):
+                quota = 0
+            if quota > 0:
+                active = con.execute(
+                    "SELECT COUNT(*) FROM task WHERE team=? AND status IN ('sirada','calisiyor')", (team,)
+                ).fetchone()[0]
+                if active >= quota:
+                    raise HTTPException(status_code=429, detail={"error": "team_quota_exceeded", "team": team, "quota": quota})
+        package = load_package(_catalog_dir(), flow["entry_agent"])
+        trace_id = "tkp_" + uuid.uuid4().hex[:12]
+        now = time.time()
+        con.execute(
+            """INSERT INTO task (task_id,trace_id,request_no,agent,version,package_digest,input,caller_json,
+                                 environment,pilot_group,status,created_at,updated_at,team,parent_trace_id,chain_json,
+                                 flow_name,flow_steps_json)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (trace_id, trace_id, body.request_no, flow["entry_agent"], package["version"],
+             package["package_digest"], body.input, json.dumps(caller, ensure_ascii=False),
+             body.environment, body.pilot_group, "calisiyor", now, now, team, None,
+             json.dumps([flow["entry_agent"]], ensure_ascii=False), flow["name"], "[]"),
+        )
+        con.commit()
+        row = con.execute("SELECT * FROM task WHERE task_id=?", (trace_id,)).fetchone()
+    finally:
+        con.close()
+
+    try:
+        with httpx.Client(timeout=3.0) as client:
+            client.post(_ops_url() + "/v1/runs", json={
+                "trace_id": trace_id, "parent_trace_id": None, "request_id": body.request_no,
+                "agent": flow["entry_agent"], "version": package["version"],
+                "package_digest": package["package_digest"], "environment": body.environment,
+                "on_behalf": caller, "chain": [flow["entry_agent"]], "tainted": False, "status": "calisiyor",
+            })
+    except Exception:  # noqa: BLE001
+        pass
+    threading.Thread(
+        target=_flow_worker,
+        args=(trace_id, trace_id, flow, {"input": body.input, "caller": caller,
+                                         "environment": body.environment, "pilot_group": body.pilot_group}, team),
+        daemon=True,
+    ).start()
+    return JSONResponse(status_code=202, content=_task_dict(row))
 
 
 @app.get("/v1/tasks")

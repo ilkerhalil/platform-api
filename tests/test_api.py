@@ -470,6 +470,72 @@ def test_promotion_blocks_when_package_changed_after_request(tmp_path, monkeypat
     assert client.get(f"/v1/promotions/{pid}").json()["status"] == "onay_bekliyor"
 
 
+def test_flow_runs_steps_and_failure_branch(tmp_path, monkeypatch):
+    import shutil as _shutil
+    import time as _time
+    from pathlib import Path
+    client = _client(tmp_path, monkeypatch)
+
+    def fake_worker(task_id, trace_id, payload):
+        text = payload.get("input", "")
+        if "fail-marker" in text:
+            api._update(task_id, status="basarisiz", error="patladi", steps=1)
+        else:
+            api._update(task_id, status="tamamlandi", result="yanit:" + text, steps=1)
+
+    monkeypatch.setattr(api, "_run_worker", fake_worker)
+
+    flows = client.get("/v1/flows")
+    assert flows.status_code == 200 and flows.json()["total"] == 1
+    assert flows.json()["flows"][0]["name"] == "claim-flow"
+
+    started = client.post("/v1/flows/claim-flow/run", json={"request_no": "flow-1", "input": "ekstre borcu?"})
+    assert started.status_code == 202, started.text
+    flow_id = started.json()["task_id"]
+    assert started.json()["flow_name"] == "claim-flow"
+    for _ in range(100):
+        task = client.get(f"/v1/tasks/{flow_id}").json()
+        if task["status"] in {"tamamlandi", "basarisiz", "iptal_edildi"}:
+            break
+        _time.sleep(0.05)
+    assert task["status"] == "tamamlandi" and task["steps"] == 2
+    assert [s["id"] for s in task["flow_steps"]] == ["triage", "taksit"]
+    assert all(s["status"] == "tamamlandi" for s in task["flow_steps"])
+    assert task["result"].startswith("yanit:Ekstre borcunu")
+    replay = client.post("/v1/flows/claim-flow/run", json={"request_no": "flow-1", "input": "x"})
+    assert replay.status_code == 200 and replay.json()["replayed"] is True
+    children = [t for t in client.get("/v1/tasks?limit=50").json()["tasks"] if t["parent_trace_id"] == task["trace_id"]]
+    assert sorted(c["agent"] for c in children) == ["claim-taksit", "claim-triage"]
+
+    # on_failure branch recovers when the first step fails
+    dst = tmp_path / "agent-catalog"
+    _shutil.copytree(Path(__file__).resolve().parents[2] / "agent-catalog", dst,
+                     ignore=_shutil.ignore_patterns(".git", "__pycache__"))
+    monkeypatch.setenv("CATALOG_DIR", str(dst))
+    (dst / "agents" / "claim-triage" / "flow.yaml").write_text(
+        "name: recovery-flow\nmax_steps: 3\nsteps:\n"
+        "  - id: first\n    agent: claim-triage\n    input: \"{{input}}\"\n    on_failure: fallback\n    on_success: end\n"
+        "  - id: fallback\n    agent: claim-triage\n    input: \"fallback {{prev}}\"\n    on_success: end\n"
+        "    on_failure: end\n", encoding="utf-8")
+    rec = client.post("/v1/flows/recovery-flow/run", json={"request_no": "flow-2", "input": "fail-marker"})
+    assert rec.status_code == 202, rec.text
+    rec_id = rec.json()["task_id"]
+    for _ in range(100):
+        rec_task = client.get(f"/v1/tasks/{rec_id}").json()
+        if rec_task["status"] in {"tamamlandi", "basarisiz", "iptal_edildi"}:
+            break
+        _time.sleep(0.05)
+    assert rec_task["status"] == "tamamlandi"
+    assert [(s["id"], s["status"]) for s in rec_task["flow_steps"]] == [("first", "basarisiz"), ("fallback", "tamamlandi")]
+
+    # cycle and unknown flow are rejected
+    (dst / "agents" / "claim-taksit" / "flow.yaml").write_text(
+        "name: bad-cycle\nsteps:\n  - id: a\n    agent: claim-triage\n    on_success: b\n"
+        "  - id: b\n    agent: claim-triage\n    on_success: a\n", encoding="utf-8")
+    assert client.post("/v1/flows/bad-cycle/run", json={"request_no": "flow-3", "input": "x"}).status_code == 404
+    assert client.post("/v1/flows/yok/run", json={"request_no": "flow-4", "input": "x"}).status_code == 404
+
+
 def test_unknown_agent_404_and_cancel_marks_task(tmp_path, monkeypatch):
     client = _client(tmp_path, monkeypatch)
     missing = client.post("/v1/tasks", json={"request_no": "r2", "agent": "yok", "input": "x"})
