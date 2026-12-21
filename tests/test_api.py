@@ -536,6 +536,37 @@ def test_flow_runs_steps_and_failure_branch(tmp_path, monkeypatch):
     assert client.post("/v1/flows/yok/run", json={"request_no": "flow-4", "input": "x"}).status_code == 404
 
 
+def test_session_id_is_passed_to_runtime_and_flow_children(tmp_path, monkeypatch):
+    import time as _time
+    client = _client(tmp_path, monkeypatch)
+    captured = []
+
+    def fake_worker(task_id, trace_id, payload):
+        captured.append(payload.get("session_id"))
+        api._update(task_id, status="tamamlandi", result="ok", steps=1)
+
+    monkeypatch.setattr(api, "_run_worker", fake_worker)
+    res = client.post("/v1/tasks", json={
+        "request_no": "sess-task", "agent": "claim-triage", "input": "ekstre",
+        "session_id": "sess-1"})
+    assert res.status_code == 201 and res.json()["session_id"] == "sess-1"
+    for _ in range(100):
+        if client.get(f"/v1/tasks/{res.json()['task_id']}").json()["status"] == "tamamlandi":
+            break
+        _time.sleep(0.02)
+    assert captured == ["sess-1"]
+
+    started = client.post("/v1/flows/claim-flow/run", json={
+        "request_no": "sess-flow", "input": "ekstre", "session_id": "flow-sess"})
+    assert started.status_code == 202 and started.json()["session_id"] == "flow-sess"
+    for _ in range(200):
+        task = client.get(f"/v1/tasks/{started.json()['task_id']}").json()
+        if task["status"] == "tamamlandi":
+            break
+        _time.sleep(0.02)
+    assert task["status"] == "tamamlandi" and captured[1:] == ["flow-sess", "flow-sess"]
+
+
 def test_parallel_flow_runs_branches_concurrently(tmp_path, monkeypatch):
     import threading as _threading
     import time as _time

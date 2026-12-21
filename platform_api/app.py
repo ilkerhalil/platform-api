@@ -102,7 +102,8 @@ def _connect() -> sqlite3.Connection:
             chain_json TEXT,
             flow_name TEXT,
             flow_steps_json TEXT,
-            payload_json TEXT
+            payload_json TEXT,
+            session_id TEXT
         );
         CREATE TABLE IF NOT EXISTS promotion (
             promotion_id TEXT PRIMARY KEY,
@@ -139,6 +140,8 @@ def _connect() -> sqlite3.Connection:
         con.execute("ALTER TABLE task ADD COLUMN flow_steps_json TEXT")
     if "payload_json" not in columns:
         con.execute("ALTER TABLE task ADD COLUMN payload_json TEXT")
+    if "session_id" not in columns:
+        con.execute("ALTER TABLE task ADD COLUMN session_id TEXT")
     return con
 
 
@@ -202,6 +205,7 @@ def _task_dict(row: sqlite3.Row, replayed: bool | None = None) -> dict[str, Any]
         "chain": json.loads(row["chain_json"]) if "chain_json" in row.keys() and row["chain_json"] else [row["agent"]],
         "flow_name": row["flow_name"] if "flow_name" in row.keys() else None,
         "flow_steps": (json.loads(row["flow_steps_json"]) if "flow_steps_json" in row.keys() and row["flow_steps_json"] else []),
+        "session_id": row["session_id"] if "session_id" in row.keys() else None,
         "result": row["result"],
         "error": row["error"],
         "steps": row["steps"],
@@ -317,6 +321,7 @@ class TaskIn(BaseModel):
     team: str | None = None
     parent_trace_id: str | None = None
     chain: list[str] | None = None
+    session_id: str | None = None
 
 
 def _docket_check(agent: str, environment: str = "pilot") -> str | None:
@@ -1097,13 +1102,14 @@ def _submit_task(body: TaskIn, team: str | None) -> JSONResponse:
         now = time.time()
         con.execute(
             """INSERT INTO task (task_id,trace_id,request_no,agent,version,package_digest,input,caller_json,
-                                 environment,pilot_group,status,created_at,updated_at,team,parent_trace_id,chain_json)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                 environment,pilot_group,status,created_at,updated_at,team,parent_trace_id,chain_json,
+                                 session_id)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 trace_id, trace_id, body.request_no, body.agent, version, package["package_digest"],
                 body.input, json.dumps(body.caller, ensure_ascii=False), body.environment,
                 body.pilot_group, "sirada", now, now, team, body.parent_trace_id,
-                json.dumps(chain, ensure_ascii=False),
+                json.dumps(chain, ensure_ascii=False), body.session_id,
             ),
         )
         con.commit()
@@ -1135,6 +1141,7 @@ def _submit_task(body: TaskIn, team: str | None) -> JSONResponse:
         "parent_trace_id": body.parent_trace_id,
         "chain": chain,
         "max_steps": 4,
+        "session_id": body.session_id,
     }
     _update(trace_id, payload_json=json.dumps(payload, ensure_ascii=False))
     _enqueue_task(trace_id, trace_id, payload)
@@ -1162,6 +1169,7 @@ class FlowRunIn(BaseModel):
     caller: dict[str, Any] = Field(default_factory=lambda: {"type": "employee", "id": "anonymous"})
     environment: str = "pilot"
     pilot_group: str | None = None
+    session_id: str | None = None
 
 
 FLOW_TERMINAL = {"tamamlandi", "basarisiz", "durduruldu", "iptal_edildi", "reddedildi"}
@@ -1235,6 +1243,7 @@ def _flow_worker(flow_task_id: str, trace_id: str, flow: dict[str, Any], body: d
                         request_no=child_request, agent=branch["agent"], input=rendered,
                         caller=body["caller"], environment=body["environment"],
                         pilot_group=body["pilot_group"], parent_trace_id=trace_id,
+                        session_id=body.get("session_id"),
                     ), team)
                     child = json.loads(response.body) if isinstance(response, JSONResponse) else response
                 except Exception as exc:  # noqa: BLE001
@@ -1331,6 +1340,7 @@ def _flow_worker(flow_task_id: str, trace_id: str, flow: dict[str, Any], body: d
                 request_no=child_request, agent=step["agent"], input=rendered,
                 caller=body["caller"], environment=body["environment"],
                 pilot_group=body["pilot_group"], parent_trace_id=trace_id,
+                session_id=body.get("session_id"),
             ), team)
             child = json.loads(response.body) if isinstance(response, JSONResponse) else response
         except Exception as exc:  # noqa: BLE001
@@ -1456,12 +1466,12 @@ def run_flow(flow_name: str, body: FlowRunIn, request: Request) -> Any:
         con.execute(
             """INSERT INTO task (task_id,trace_id,request_no,agent,version,package_digest,input,caller_json,
                                  environment,pilot_group,status,created_at,updated_at,team,parent_trace_id,chain_json,
-                                 flow_name,flow_steps_json)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                 flow_name,flow_steps_json,session_id)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (trace_id, trace_id, body.request_no, flow["entry_agent"], package["version"],
              package["package_digest"], body.input, json.dumps(caller, ensure_ascii=False),
              body.environment, body.pilot_group, "calisiyor", now, now, team, None,
-             json.dumps([flow["entry_agent"]], ensure_ascii=False), flow["name"], "[]"),
+             json.dumps([flow["entry_agent"]], ensure_ascii=False), flow["name"], "[]", body.session_id),
         )
         con.commit()
         row = con.execute("SELECT * FROM task WHERE task_id=?", (trace_id,)).fetchone()
@@ -1481,7 +1491,8 @@ def run_flow(flow_name: str, body: FlowRunIn, request: Request) -> Any:
     threading.Thread(
         target=_flow_worker,
         args=(trace_id, trace_id, flow, {"input": body.input, "caller": caller,
-                                         "environment": body.environment, "pilot_group": body.pilot_group}, team),
+                                         "environment": body.environment, "pilot_group": body.pilot_group,
+                                         "session_id": body.session_id}, team),
         daemon=True,
     ).start()
     return JSONResponse(status_code=202, content=_task_dict(row))
