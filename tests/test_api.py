@@ -146,6 +146,76 @@ def test_approve_resumes_and_deny_marks_rejected(tmp_path, monkeypatch):
     assert denied.json()["error"].startswith("approval_denied")
 
 
+def test_draft_and_propose_flow(tmp_path, monkeypatch):
+    import shutil as _shutil
+    from pathlib import Path
+    client = _client(tmp_path, monkeypatch)
+    dst = tmp_path / "agent-catalog"
+    _shutil.copytree(Path(__file__).resolve().parents[2] / "agent-catalog", dst, ignore=_shutil.ignore_patterns(".git", "__pycache__"))
+    monkeypatch.setenv("CATALOG_DIR", str(dst))
+    saved = client.post("/v1/agents/claim-triage/draft", json={"prompt": "Kısa ve kanıtlı yanıt ver."}).json()
+    assert saved["changed"] == ["prompt.md"] and saved["package_digest"].startswith("sha256:")
+    assert client.post("/v1/agents/claim-triage/propose", json={"branch": "bad..branch", "title": "x"}).status_code == 422
+    # no git repo yet -> explicit 409, then a temp git init makes the local PR flow work
+    assert client.post("/v1/agents/claim-triage/propose", json={"branch": "feat/triage", "title": "t"}).status_code == 409
+    import subprocess
+    subprocess.run(["git", "-C", str(dst), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(dst), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(dst), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base"], check=True)
+    client.post("/v1/agents/claim-triage/draft", json={"skill_content": "yeni kural"})
+    proposed = client.post("/v1/agents/claim-triage/propose", json={"branch": "feat/triage", "title": "Update triage"})
+    assert proposed.status_code == 201, proposed.text
+    assert proposed.json()["branch"] == "feat/triage" and len(proposed.json()["commit"]) == 40
+    assert proposed.json()["pr"] is None  # GitHub env absent -> local branch/commit only
+
+
+def test_self_service_eval_endpoint(tmp_path, monkeypatch):
+    import platform_api.app as api
+    client = _client(tmp_path, monkeypatch)
+    monkeypatch.delenv("EVAL_SIGN_KEY", raising=False)
+    monkeypatch.delenv("REGISTRY_EVAL_KEY", raising=False)
+    assert client.post("/v1/agents/claim-triage/eval", json={}).status_code == 503
+    seen = {}
+
+    def fake_eval(package, agent, request, harness_version):
+        seen["digest"] = package["package_digest"]
+        return {"suite": "claim-triage-v1", "success_rate": 1.0, "total_cases": 3, "package_digest": package["package_digest"]}
+
+    monkeypatch.setattr(api, "_execute_eval", fake_eval)
+    res = client.post("/v1/agents/claim-triage/eval", json={})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["eval_result"]["success_rate"] == 1.0 and body["package_digest"] == seen["digest"]
+    assert client.post("/v1/agents/yok-boyle-bir-ajan/eval", json={}).status_code == 404
+
+
+def test_rfc8693_token_exchange_and_verify(tmp_path, monkeypatch):
+    client = _client(tmp_path, monkeypatch)
+    monkeypatch.setenv("PLATFORM_API_TOKENS", json.dumps({"tok-a": {"team": "claims-a"}}))
+    assert client.post("/v1/tokens/exchange", json={"subject_token": "tok-a", "audience": "agent-gateway"}).status_code == 503
+    monkeypatch.setenv("TOKEN_EXCHANGE_KEY", "exchange-secret")
+    bad = client.post("/v1/tokens/exchange", json={"subject_token": "nope", "audience": "agent-gateway"})
+    assert bad.status_code == 401
+    res = client.post("/v1/tokens/exchange", json={"subject_token": "tok-a", "audience": "agent-gateway",
+                                                  "scope": "tools:call", "agent": "claim-triage"})
+    assert res.status_code == 200
+    token = res.json()["access_token"]
+    assert res.json()["expires_in"] == 300 and token.count(".") == 2
+    claims = client.post("/v1/tokens/verify", json={"token": token}, headers={"Authorization": "Bearer tok-a"}).json()["claims"]
+    assert claims["team"] == "claims-a" and claims["aud"] == "agent-gateway" and claims["agent"] == "claim-triage"
+    assert claims["act"] == {"sub": "platform-api"}
+
+
+def test_a2a_cycle_and_depth_are_rejected(tmp_path, monkeypatch):
+    client = _client(tmp_path, monkeypatch)
+    cyc = client.post("/v1/tasks", json={"request_no": "cyc-1", "agent": "claim-coordinator", "input": "x",
+                                        "chain": ["claim-triage", "claim-coordinator"]})
+    assert cyc.status_code == 409 and cyc.json()["detail"]["error"] == "a2a_cycle"
+    deep = client.post("/v1/tasks", json={"request_no": "deep-1", "agent": "claim-coordinator", "input": "x",
+                                          "chain": ["a", "b", "c", "d"]})
+    assert deep.status_code == 409 and deep.json()["detail"]["error"] == "a2a_depth_exceeded"
+
+
 def test_test_environment_skips_docket_resolve(monkeypatch):
     monkeypatch.setenv("DOCKET_URL", "http://docket.invalid")
     assert api._docket_check("claim-triage", "test") is None

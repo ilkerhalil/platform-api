@@ -7,14 +7,21 @@ runtime in turn talks only to agent-gateway.  The console calls this API only.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
 import os
+import re
+import shutil
 import sqlite3
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -23,7 +30,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from agent_catalog.evals import docket_manifest
+from agent_catalog.evals import docket_manifest, export_evals
 from agent_catalog.package import PackageError, load_package
 
 app = FastAPI(title="platform-api", version="0.1.0")
@@ -77,13 +84,19 @@ def _connect() -> sqlite3.Connection:
             cost_usd REAL NOT NULL DEFAULT 0,
             created_at REAL NOT NULL,
             updated_at REAL NOT NULL,
-            team TEXT
+            team TEXT,
+            parent_trace_id TEXT,
+            chain_json TEXT
         );
         """
     )
     columns = [r[1] for r in con.execute("PRAGMA table_info(task)").fetchall()]
     if "team" not in columns:
         con.execute("ALTER TABLE task ADD COLUMN team TEXT")
+    if "parent_trace_id" not in columns:
+        con.execute("ALTER TABLE task ADD COLUMN parent_trace_id TEXT")
+    if "chain_json" not in columns:
+        con.execute("ALTER TABLE task ADD COLUMN chain_json TEXT")
     return con
 
 
@@ -143,6 +156,8 @@ def _task_dict(row: sqlite3.Row, replayed: bool | None = None) -> dict[str, Any]
         "team": row["team"] if "team" in row.keys() else None,
         "status": row["status"],
         "a2a_state": A2A_STATE.get(row["status"], "FAILED"),
+        "parent_trace_id": row["parent_trace_id"] if "parent_trace_id" in row.keys() else None,
+        "chain": json.loads(row["chain_json"]) if "chain_json" in row.keys() and row["chain_json"] else [row["agent"]],
         "result": row["result"],
         "error": row["error"],
         "steps": row["steps"],
@@ -194,6 +209,30 @@ def _docket_error(res: httpx.Response, step: str) -> HTTPException:
     return HTTPException(status_code=code, detail={"error": "docket_error", "step": step, "status": res.status_code, "docket": detail})
 
 
+def _docket_runtime_approval(row: Any, approval: dict[str, Any], approver: str, decision: str,
+                             reason: str | None = None) -> str | None:
+    """Record/decide the human approval in docket; fail-closed when DOCKET_URL is set."""
+    base = os.environ.get("DOCKET_URL", "").rstrip("/")
+    if not base:
+        return None
+    tool = approval.get("tool")
+    args_digest = approval.get("args_digest")
+    if not tool or not args_digest:
+        raise HTTPException(status_code=409, detail={"error": "approval_missing_tool_or_digest"})
+    created = _docket_request("POST", "/v1/runtime-approvals", {
+        "tenant": _docket_tenant(), "trace_id": row["trace_id"], "tool": tool,
+        "args_digest": args_digest, "requested_by": approver, "ttl_seconds": 900,
+    })
+    if created.status_code != 201:
+        raise _docket_error(created, "runtime_approval_create")
+    approval_id = created.json()["id"]
+    decided = _docket_request("POST", f"/v1/runtime-approvals/{approval_id}/decide",
+                              {"decision": decision, "reason": reason})
+    if decided.status_code != 200:
+        raise _docket_error(decided, "runtime_approval_decide")
+    return str(approval_id)
+
+
 class TaskIn(BaseModel):
     request_no: str
     agent: str
@@ -203,6 +242,8 @@ class TaskIn(BaseModel):
     pilot_group: str | None = None
     version: str | None = None
     team: str | None = None
+    parent_trace_id: str | None = None
+    chain: list[str] | None = None
 
 
 def _docket_check(agent: str, environment: str = "pilot") -> str | None:
@@ -310,7 +351,7 @@ def _run_worker(task_id: str, trace_id: str, payload: dict[str, Any]) -> None:
 @app.middleware("http")
 async def _token_gate(request: Request, call_next: Any) -> Any:
     request.state.team = None
-    if not request.url.path.startswith("/v1") or request.method == "OPTIONS" or request.url.path.startswith("/v1/webhooks/"):
+    if not request.url.path.startswith("/v1") or request.method == "OPTIONS" or request.url.path.startswith("/v1/webhooks/") or request.url.path == "/v1/tokens/exchange":
         return await call_next(request)
     tokens_raw = os.environ.get("PLATFORM_API_TOKENS", "")
     if tokens_raw:
@@ -336,6 +377,169 @@ async def _token_gate(request: Request, call_next: Any) -> Any:
 @app.get("/healthz")
 def healthz() -> dict[str, str]:
     return {"status": "ok"}
+
+
+class DraftIn(BaseModel):
+    prompt: str | None = None
+    skill_content: str | None = None
+    skill_name: str | None = None
+
+
+@app.post("/v1/agents/{agent}/draft")
+def save_draft(agent: str, body: DraftIn, request: Request) -> dict[str, Any]:
+    """Self-service editor: write prompt/skill into the team package; digest changes, eval must re-run."""
+    try:
+        package = load_package(_catalog_dir(), agent)
+    except PackageError as exc:
+        raise HTTPException(status_code=404, detail={"error": "agent_package_not_found", "message": str(exc)}) from exc
+    team = _team_of(request)
+    if team is not None and team != package["owner"]:
+        raise HTTPException(status_code=403, detail={"error": "team_scope_denied", "owner": package["owner"]})
+    root = os.path.abspath(os.path.join(_catalog_dir(), agent))
+    changed: list[str] = []
+    if body.prompt is not None:
+        prompt_path = os.path.join(root, "prompt.md")
+        with open(prompt_path, "w", encoding="utf-8") as fh:
+            fh.write(body.prompt)
+        changed.append("prompt.md")
+    if body.skill_content is not None:
+        skills = package.get("skills") or []
+        target = body.skill_name or (skills[0]["name"] if skills else "")
+        if not target or not any(s["name"] == target for s in skills):
+            raise HTTPException(status_code=404, detail={"error": "skill_not_found", "skill": target})
+        skill_path = os.path.join(root, "skills", target, "SKILL.md")
+        with open(skill_path, "w", encoding="utf-8") as fh:
+            fh.write(body.skill_content)
+        changed.append(f"skills/{target}/SKILL.md")
+    if not changed:
+        raise HTTPException(status_code=422, detail={"error": "no_draft_fields"})
+    updated = load_package(_catalog_dir(), agent)
+    return {"agent": agent, "changed": changed, "package_digest": updated["package_digest"],
+            "evals_digest": updated["evals_digest"], "next": "run eval with --package-digest and publish"}
+
+
+class ProposeIn(BaseModel):
+    branch: str = Field(min_length=1, max_length=80)
+    title: str = Field(min_length=1, max_length=120)
+    body: str | None = None
+    base: str = "main"
+
+
+@app.post("/v1/agents/{agent}/propose", status_code=201)
+def propose_draft(agent: str, body: ProposeIn, request: Request) -> dict[str, Any]:
+    """Commit the package draft on a branch and open a GitHub PR when GITHUB_REPO/token are configured."""
+    if not re.fullmatch(r"[A-Za-z0-9._/-]+", body.branch) or ".." in body.branch:
+        raise HTTPException(status_code=422, detail={"error": "invalid_branch"})
+    package = load_package(_catalog_dir(), agent)
+    team = _team_of(request)
+    if team is not None and team != package["owner"]:
+        raise HTTPException(status_code=403, detail={"error": "team_scope_denied", "owner": package["owner"]})
+    repo = os.path.dirname(os.path.abspath(_catalog_dir()))
+
+    def git(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+
+    if not os.path.isdir(os.path.join(repo, ".git")):
+        raise HTTPException(status_code=409, detail={"error": "catalog_not_a_git_repo"})
+    if git("rev-parse", "--verify", body.branch).returncode == 0:
+        raise HTTPException(status_code=409, detail={"error": "branch_exists", "branch": body.branch})
+    checkout = git("checkout", "-b", body.branch)
+    if checkout.returncode != 0:
+        raise HTTPException(status_code=409, detail={"error": "branch_create_failed", "detail": checkout.stderr[-300:]})
+    git("add", os.path.join("agents", agent))
+    diff = git("diff", "--cached", "--quiet")
+    if diff.returncode == 0:
+        raise HTTPException(status_code=409, detail={"error": "no_changes_to_propose"})
+    commit = git("-c", "user.name=agent-platform", "-c", "user.email=agent-platform@local", "commit", "-m", body.title)
+    if commit.returncode != 0:
+        raise HTTPException(status_code=500, detail={"error": "commit_failed", "detail": commit.stderr[-300:]})
+    commit_sha = git("rev-parse", "HEAD").stdout.strip()
+    result: dict[str, Any] = {"agent": agent, "branch": body.branch, "commit": commit_sha, "pr": None}
+    github_repo = os.environ.get("GITHUB_REPO", "")
+    token = os.environ.get("GITHUB_TOKEN", "")
+    if github_repo and token:
+        push = subprocess.run(
+            ["git", "-C", repo, "-c", "credential.helper=", "push",
+             f"https://x-access-token:{token}@github.com/{github_repo}.git", f"HEAD:refs/heads/{body.branch}"],
+            capture_output=True, text=True,
+        )
+        if push.returncode != 0:
+            raise HTTPException(status_code=502, detail={"error": "push_failed", "detail": push.stderr[-300:]})
+        try:
+            res = httpx.post(
+                f"https://api.github.com/repos/{github_repo}/pulls",
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+                json={"title": body.title, "head": body.branch, "base": body.base, "body": body.body or ""},
+                timeout=10.0,
+            )
+            res.raise_for_status()
+            data = res.json()
+            result["pr"] = {"number": data.get("number"), "url": data.get("html_url")}
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail={"error": "github_pr_failed", "message": str(exc)[:200]}) from exc
+    return result
+
+
+class EvalIn(BaseModel):
+    harness_version: str = "docket-evalkit-0.1.4"
+
+
+def _execute_eval(package: dict[str, Any], agent: str, request: Request, harness_version: str) -> dict[str, Any]:
+    """Run docket-evalkit against this live API and return signed evidence (no CLI needed by the team)."""
+    sign_key = os.environ.get("EVAL_SIGN_KEY") or os.environ.get("REGISTRY_EVAL_KEY") or ""
+    if not sign_key:
+        raise HTTPException(status_code=503, detail={"error": "eval_signing_not_configured"})
+    cli = shutil.which("docket-evalkit") or str(Path(sys.executable).parent / "docket-evalkit")
+    if not os.path.isfile(cli):
+        raise HTTPException(status_code=503, detail={"error": "evalkit_unavailable"})
+    tmp = tempfile.mkdtemp(prefix="self-service-eval-")
+    try:
+        dataset = os.path.join(tmp, "cases.jsonl")
+        out = os.path.join(tmp, "eval.json")
+        export_evals(package, dataset)
+        manifest = docket_manifest(package, tenant=_docket_tenant())
+        env = os.environ.copy()
+        env.update({
+            "REGISTRY_EVAL_KEY": sign_key, "PLATFORM_API_URL": str(request.base_url).rstrip("/"),
+            "EVAL_AGENT": agent, "EVAL_ENVIRONMENT": "test",
+        })
+        auth = request.headers.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            env["PLATFORM_API_TOKEN"] = auth[7:]
+        run = subprocess.run(
+            [cli, "run", "--dataset", dataset, "--target", "agent_catalog.eval_target:run",
+             "--harness-version", harness_version, "--suite", manifest["evals"]["suite"], "--out", out,
+             "--package-digest", package["package_digest"], "--sign-key-env", "REGISTRY_EVAL_KEY"],
+            cwd=os.getcwd(), env=env, capture_output=True, text=True, timeout=120,
+        )
+        if run.returncode != 0:
+            tail = (run.stderr or run.stdout)[-300:]
+            raise HTTPException(status_code=502, detail={"error": "eval_run_failed", "message": tail})
+        evidence = json.loads(Path(out).read_text(encoding="utf-8"))
+        try:
+            from docket.eval_attestation import verify_attestation
+            from docket.signers import HmacSigner
+            verify_attestation(evidence, HmacSigner(sign_key), required=True)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail={"error": "eval_attestation_invalid", "message": str(exc)[:200]}) from exc
+        return evidence
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+@app.post("/v1/agents/{agent}/eval")
+def eval_agent(agent: str, body: EvalIn, request: Request) -> dict[str, Any]:
+    """Self-service eval: run the agent's golden cases against the live API, sign and return evidence."""
+    try:
+        package = load_package(_catalog_dir(), agent)
+    except PackageError as exc:
+        raise HTTPException(status_code=404, detail={"error": "agent_package_not_found", "message": str(exc)}) from exc
+    team = _team_of(request)
+    if team is not None and team != package["owner"]:
+        raise HTTPException(status_code=403, detail={"error": "team_scope_denied", "owner": package["owner"]})
+    evidence = _execute_eval(package, agent, request, body.harness_version)
+    return {"agent": agent, "package_digest": package["package_digest"], "evals_digest": package["evals_digest"],
+            "eval_result": evidence}
 
 
 @app.post("/v1/agents/{agent}/publish")
@@ -443,6 +647,12 @@ def create_task(body: TaskIn, request: Request) -> Any:
                 ).fetchone()[0]
                 if active >= quota:
                     raise HTTPException(status_code=429, detail={"error": "team_quota_exceeded", "team": team, "quota": quota})
+        chain = list(body.chain or [])
+        if body.agent in chain:
+            raise HTTPException(status_code=409, detail={"error": "a2a_cycle", "chain": chain + [body.agent]})
+        if len(chain) >= 4:
+            raise HTTPException(status_code=409, detail={"error": "a2a_depth_exceeded", "max_depth": 4})
+        chain.append(body.agent)
         try:
             package = load_package(_catalog_dir(), body.agent)
         except PackageError as exc:
@@ -455,12 +665,13 @@ def create_task(body: TaskIn, request: Request) -> Any:
         now = time.time()
         con.execute(
             """INSERT INTO task (task_id,trace_id,request_no,agent,version,package_digest,input,caller_json,
-                                 environment,pilot_group,status,created_at,updated_at,team)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                 environment,pilot_group,status,created_at,updated_at,team,parent_trace_id,chain_json)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 trace_id, trace_id, body.request_no, body.agent, version, package["package_digest"],
                 body.input, json.dumps(body.caller, ensure_ascii=False), body.environment,
-                body.pilot_group, "sirada", now, now, team,
+                body.pilot_group, "sirada", now, now, team, body.parent_trace_id,
+                json.dumps(chain, ensure_ascii=False),
             ),
         )
         con.commit()
@@ -489,7 +700,8 @@ def create_task(body: TaskIn, request: Request) -> Any:
         "user": body.caller,
         "environment": body.environment,
         "pilot_group": body.pilot_group,
-        "chain": [body.agent],
+        "parent_trace_id": body.parent_trace_id,
+        "chain": chain,
         "max_steps": 4,
     }
     threading.Thread(target=_run_worker, args=(trace_id, trace_id, payload), daemon=True).start()
@@ -568,14 +780,18 @@ def approve_task(task_id: str, body: ApproveIn, request: Request) -> Any:
         approval = json.loads(row["approval_json"] or "{}")
         if not approval.get("tool"):
             raise HTTPException(status_code=409, detail={"error": "approval_missing_tool"})
+        docket_approval_id = _docket_runtime_approval(row, approval, body.approver, "approve")
+        gateway_body: dict[str, Any] = {
+            "trace_id": row["trace_id"], "tool": approval["tool"],
+            "args": approval.get("args") or {}, "approved_by": body.approver, "single_use": True,
+        }
+        if docket_approval_id:
+            gateway_body["docket_approval_id"] = docket_approval_id
         try:
             with httpx.Client(timeout=5.0) as client:
                 gres = client.post(
                     _gateway_url() + "/v1/approvals",
-                    json={
-                        "trace_id": row["trace_id"], "tool": approval["tool"],
-                        "args": approval.get("args") or {}, "approved_by": body.approver, "single_use": True,
-                    },
+                    json=gateway_body,
                     headers=_gateway_headers(),
                 )
         except Exception as exc:  # noqa: BLE001
@@ -594,6 +810,8 @@ def approve_task(task_id: str, body: ApproveIn, request: Request) -> Any:
         if rres.status_code not in (200, 202):
             raise HTTPException(status_code=502, detail={"error": "runtime_resume_failed", "status": rres.status_code, "runtime": rres.text[:200]})
         approval.update({"approved_by": body.approver, "gateway_approval_id": approval_id})
+        if docket_approval_id:
+            approval["docket_approval_id"] = docket_approval_id
         con.execute(
             "UPDATE task SET status='calisiyor', approval_json=?, updated_at=? WHERE task_id=?",
             (json.dumps(approval, ensure_ascii=False), time.time(), row["task_id"]),
@@ -624,6 +842,12 @@ def deny_task(task_id: str, body: DenyIn, request: Request) -> Any:
             pass
         approval = json.loads(row["approval_json"] or "{}")
         approval.update({"denied_by": body.approver, "reason": body.reason or "insan reddetti"})
+        try:
+            docket_deny_id = _docket_runtime_approval(row, approval, body.approver, "deny", body.reason)
+            if docket_deny_id:
+                approval["docket_approval_id"] = docket_deny_id
+        except HTTPException as exc:
+            approval["docket_deny_error"] = exc.detail
         error = f"approval_denied: {body.reason}" if body.reason else "approval_denied"
         con.execute(
             "UPDATE task SET status='reddedildi', error=?, approval_json=?, updated_at=? WHERE task_id=?",
@@ -634,6 +858,75 @@ def deny_task(task_id: str, body: DenyIn, request: Request) -> Any:
         return _task_dict(fresh)
     finally:
         con.close()
+
+
+class TokenExchangeIn(BaseModel):
+    subject_token: str = Field(min_length=1)
+    audience: str = Field(min_length=1)
+    scope: str = ""
+    agent: str | None = None
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _jwt_sign(claims: dict[str, Any], key: str) -> str:
+    header = _b64url(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    payload = _b64url(json.dumps(claims, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
+    signing_input = f"{header}.{payload}".encode("ascii")
+    sig = _b64url(hmac.new(key.encode("utf-8"), signing_input, hashlib.sha256).digest())
+    return f"{header}.{payload}.{sig}"
+
+
+def _jwt_verify(token: str, key: str) -> dict[str, Any]:
+    try:
+        header_b64, payload_b64, sig = token.split(".")
+        expected = _b64url(hmac.new(key.encode("utf-8"), f"{header_b64}.{payload_b64}".encode("ascii"), hashlib.sha256).digest())
+        if not hmac.compare_digest(sig, expected):
+            raise ValueError("signature")
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64 + "=" * (-len(payload_b64) % 4)))
+        if int(payload.get("exp", 0)) < int(time.time()):
+            raise ValueError("expired")
+        return payload
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=401, detail={"error": "invalid_token", "message": str(exc)[:120]}) from exc
+
+
+@app.post("/v1/tokens/exchange")
+def token_exchange(body: TokenExchangeIn) -> dict[str, Any]:
+    """RFC 8693-shaped token exchange: subject token -> short-lived audience-scoped JWT."""
+    key = os.environ.get("TOKEN_EXCHANGE_KEY", "")
+    if not key:
+        raise HTTPException(status_code=503, detail={"error": "token_exchange_not_configured"})
+    teams: dict[str, dict[str, Any]] = {}
+    if os.environ.get("PLATFORM_API_TOKENS"):
+        try:
+            teams = json.loads(os.environ["PLATFORM_API_TOKENS"])
+        except ValueError as exc:
+            raise HTTPException(status_code=503, detail={"error": "invalid_tokens_config"}) from exc
+    spec = teams.get(body.subject_token) if isinstance(teams, dict) else None
+    if isinstance(spec, dict):
+        team, subject = str(spec.get("team") or ""), f"team:{spec.get('team')}"
+    elif os.environ.get("PLATFORM_API_TOKEN") and hmac.compare_digest(body.subject_token, os.environ["PLATFORM_API_TOKEN"]):
+        team, subject = "default", "platform-user"
+    else:
+        raise HTTPException(status_code=401, detail={"error": "invalid_subject_token"})
+    now = int(time.time())
+    claims = {"iss": "platform-api", "sub": subject, "aud": body.audience, "scope": body.scope,
+              "team": team, "agent": body.agent, "iat": now, "exp": now + 300,
+              "jti": uuid.uuid4().hex, "act": {"sub": "platform-api"}}
+    return {"access_token": _jwt_sign(claims, key), "issued_token_type": "urn:ietf:params:oauth:token-type:jwt",
+            "token_type": "Bearer", "expires_in": 300, "scope": body.scope}
+
+
+@app.post("/v1/tokens/verify")
+def token_verify(body: dict[str, Any]) -> dict[str, Any]:
+    key = os.environ.get("TOKEN_EXCHANGE_KEY", "")
+    if not key:
+        raise HTTPException(status_code=503, detail={"error": "token_exchange_not_configured"})
+    token = str(body.get("token") or "")
+    return {"claims": _jwt_verify(token, key)}
 
 
 @app.get("/v1/fleet")
@@ -673,9 +966,23 @@ def task_trace(task_id: str, request: Request) -> dict[str, Any]:
     if res.status_code != 200:
         return {"trace_id": trace_id, "available": False, "status": res.status_code, "spans": []}
     data = res.json()
+    con = _connect()
+    try:
+        children_rows = con.execute("SELECT * FROM task WHERE parent_trace_id=?", (trace_id,)).fetchall()
+        children = [_task_dict(r) for r in children_rows if _can_see(r, request)]
+    finally:
+        con.close()
+    for child in children:
+        try:
+            cres = httpx.get(_ops_url() + f"/v1/runs/{child['trace_id']}", timeout=3.0)
+            if cres.status_code == 200:
+                child["spans"] = cres.json().get("spans", [])
+        except Exception:  # noqa: BLE001 - child trace is best-effort
+            pass
     return {
         "trace_id": trace_id, "available": True, "spans": data.get("spans", []),
         "duration_ms": data.get("duration_ms"), "tokens": data.get("tokens"), "cost_usd": data.get("cost_usd"),
+        "children": children,
     }
 
 
