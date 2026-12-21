@@ -21,6 +21,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from agent_catalog.evals import docket_manifest
 from agent_catalog.package import PackageError, load_package
 
 app = FastAPI(title="platform-api", version="0.1.0")
@@ -128,6 +129,44 @@ def _task_dict(row: sqlite3.Row, replayed: bool | None = None) -> dict[str, Any]
     return out
 
 
+class PublishIn(BaseModel):
+    eval_result: dict[str, Any]
+    git_commit: str | None = None
+    promote: bool = True
+    env: str = "pilot"
+    region: str = "default"
+    canary_weight: int = 0
+
+
+def _docket_headers() -> dict[str, str]:
+    key = os.environ.get("DOCKET_API_KEY", "")
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
+
+def _docket_tenant() -> str:
+    return os.environ.get("DOCKET_TENANT", "denizbank")
+
+
+def _docket_request(method: str, path: str, body: dict[str, Any] | None = None) -> httpx.Response:
+    base = os.environ.get("DOCKET_URL", "").rstrip("/")
+    if not base:
+        raise HTTPException(status_code=503, detail={"error": "docket_not_configured"})
+    try:
+        return httpx.request(method, base + path, json=body, headers=_docket_headers(), timeout=15.0)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=503, detail={"error": "docket_unreachable", "message": str(exc)[:200]}) from exc
+
+
+def _docket_error(res: httpx.Response, step: str) -> HTTPException:
+    try:
+        body: Any = res.json()
+        detail = body.get("detail", body) if isinstance(body, dict) else body
+    except ValueError:
+        detail = res.text[:300]
+    code = res.status_code if res.status_code in (400, 401, 403, 404, 409, 422) else 502
+    return HTTPException(status_code=code, detail={"error": "docket_error", "step": step, "status": res.status_code, "docket": detail})
+
+
 class TaskIn(BaseModel):
     request_no: str
     agent: str
@@ -138,8 +177,14 @@ class TaskIn(BaseModel):
     version: str | None = None
 
 
-def _docket_check(agent: str) -> str | None:
-    """Optional: fail-closed if an active docket version cannot be resolved."""
+def _docket_check(agent: str, environment: str = "pilot") -> str | None:
+    """Optional: fail-closed if an active docket version cannot be resolved.
+
+    The ``test`` environment runs a draft package through the eval line before it
+    is published, so it does not require an active docket deployment.
+    """
+    if environment == "test":
+        return None
     base = os.environ.get("DOCKET_URL", "").rstrip("/")
     if not base:
         return None
@@ -243,6 +288,86 @@ def healthz() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.post("/v1/agents/{agent}/publish")
+def publish_agent(agent: str, body: PublishIn) -> dict[str, Any]:
+    """Publish a catalog package to docket: agent → version → signed eval → promote."""
+    try:
+        package = load_package(_catalog_dir(), agent)
+    except PackageError as exc:
+        raise HTTPException(status_code=404, detail={"error": "agent_package_not_found", "message": str(exc)}) from exc
+    eval_result = body.eval_result
+    required = {"suite", "success_rate", "total_cases", "dataset_hash", "harness_version", "started_at", "finished_at", "suites", "attestation"}
+    missing = sorted(required - set(eval_result))
+    if missing:
+        raise HTTPException(status_code=422, detail={"error": "eval_evidence_incomplete", "missing": missing})
+
+    tenant = _docket_tenant()
+    manifest = docket_manifest(package, tenant=tenant)
+    if eval_result.get("suite") != manifest["evals"]["suite"]:
+        raise HTTPException(status_code=422, detail={"error": "eval_suite_mismatch", "expected": manifest["evals"]["suite"], "got": eval_result.get("suite")})
+    semver = package["version"]
+
+    res = _docket_request("GET", f"/v1/agents/{tenant}/{agent}")
+    if res.status_code == 404:
+        res = _docket_request("POST", "/v1/agents", {
+            "name": agent, "tenant": tenant, "owner_team": package["owner"],
+            "purpose": package["purpose"] or f"{agent} agent",
+        })
+        if res.status_code not in (200, 201):
+            raise _docket_error(res, "create_agent")
+    elif res.status_code != 200:
+        raise _docket_error(res, "get_agent")
+    agent_detail = res.json() if res.status_code == 200 else {}
+
+    existing = False
+    res = _docket_request("POST", f"/v1/agents/{tenant}/{agent}/versions", {
+        "manifest": manifest, "git_commit": body.git_commit,
+    })
+    if res.status_code == 201:
+        state = "draft"
+    elif res.status_code == 409:
+        existing = True
+        listing = _docket_request("GET", f"/v1/agents/{tenant}/{agent}/versions")
+        if listing.status_code != 200:
+            raise _docket_error(listing, "list_versions")
+        found = next((v for v in listing.json().get("versions", []) if v.get("semver") == semver), None)
+        if not found:
+            raise _docket_error(res, "create_version")
+        state = found.get("state", "draft")
+    else:
+        raise _docket_error(res, "create_version")
+
+    if state == "draft":
+        res = _docket_request("POST", f"/v1/agents/{tenant}/{agent}/versions/{semver}:validate", eval_result)
+        if res.status_code not in (200, 201):
+            raise _docket_error(res, "validate_version")
+        state = res.json().get("state", "validated")
+
+    promotion = None
+    if body.promote and state not in {"candidate", "active"}:
+        res = _docket_request("POST", f"/v1/agents/{tenant}/{agent}/versions/{semver}:promote", {
+            "env": body.env, "region": body.region, "canary_weight": body.canary_weight,
+        })
+        if res.status_code not in (200, 201):
+            raise _docket_error(res, "promote_version")
+        promotion = res.json()
+        state = promotion.get("state") or promotion.get("status") or state
+
+    return {
+        "tenant": tenant,
+        "agent": agent,
+        "version": semver,
+        "package_digest": package["package_digest"],
+        "evals_digest": package["evals_digest"],
+        "eval_success_rate": eval_result.get("success_rate"),
+        "eval_total_cases": eval_result.get("total_cases"),
+        "state": state,
+        "promotion": promotion,
+        "already_published": existing,
+        "agent_detail_state": agent_detail.get("state") if isinstance(agent_detail, dict) else None,
+    }
+
+
 @app.post("/v1/tasks")
 def create_task(body: TaskIn) -> Any:
     con = _connect()
@@ -255,7 +380,7 @@ def create_task(body: TaskIn) -> Any:
         except PackageError as exc:
             raise HTTPException(status_code=404, detail={"error": "agent_package_not_found", "message": str(exc)}) from exc
         version = package["version"]
-        docket_version = _docket_check(body.agent)
+        docket_version = _docket_check(body.agent, body.environment)
         if docket_version:
             version = docket_version
         trace_id = "tkp_" + uuid.uuid4().hex[:12]
