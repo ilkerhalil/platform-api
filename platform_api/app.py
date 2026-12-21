@@ -428,7 +428,7 @@ class ProposeIn(BaseModel):
 @app.post("/v1/agents/{agent}/propose", status_code=201)
 def propose_draft(agent: str, body: ProposeIn, request: Request) -> dict[str, Any]:
     """Commit the package draft on a branch and open a GitHub PR when GITHUB_REPO/token are configured."""
-    if not re.fullmatch(r"[A-Za-z0-9._/-]+", body.branch) or ".." in body.branch:
+    if not re.fullmatch(r"[A-Za-z0-9._/-]+", body.branch) or ".." in body.branch or body.branch.startswith(("-", "/")) or body.branch.endswith(("/", ".lock")):
         raise HTTPException(status_code=422, detail={"error": "invalid_branch"})
     package = load_package(_catalog_dir(), agent)
     team = _team_of(request)
@@ -543,12 +543,15 @@ def eval_agent(agent: str, body: EvalIn, request: Request) -> dict[str, Any]:
 
 
 @app.post("/v1/agents/{agent}/publish")
-def publish_agent(agent: str, body: PublishIn) -> dict[str, Any]:
+def publish_agent(agent: str, body: PublishIn, request: Request) -> dict[str, Any]:
     """Publish a catalog package to docket: agent → version → signed eval → promote."""
     try:
         package = load_package(_catalog_dir(), agent)
     except PackageError as exc:
         raise HTTPException(status_code=404, detail={"error": "agent_package_not_found", "message": str(exc)}) from exc
+    team = _team_of(request)
+    if team is not None and team != package["owner"]:
+        raise HTTPException(status_code=403, detail={"error": "team_scope_denied", "owner": package["owner"]})
     eval_result = body.eval_result
     required = {"suite", "success_rate", "total_cases", "dataset_hash", "harness_version", "started_at", "finished_at", "suites", "attestation", "package_digest"}
     missing = sorted(required - set(eval_result))

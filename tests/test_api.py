@@ -156,6 +156,12 @@ def test_draft_and_propose_flow(tmp_path, monkeypatch):
     saved = client.post("/v1/agents/claim-triage/draft", json={"prompt": "Kısa ve kanıtlı yanıt ver."}).json()
     assert saved["changed"] == ["prompt.md"] and saved["package_digest"].startswith("sha256:")
     assert client.post("/v1/agents/claim-triage/propose", json={"branch": "bad..branch", "title": "x"}).status_code == 422
+    assert client.post("/v1/agents/claim-triage/propose", json={"branch": "--detach", "title": "x"}).status_code == 422
+    # another team cannot publish this owner's package
+    monkeypatch.setenv("PLATFORM_API_TOKENS", json.dumps({"tok-a": {"team": "claims-a"}, "tok-b": {"team": "claims-b"}}))
+    other = client.post("/v1/agents/claim-triage/publish", json={"eval_result": {}}, headers={"Authorization": "Bearer tok-b"})
+    assert other.status_code == 403 and other.json()["detail"]["error"] == "team_scope_denied"
+    monkeypatch.delenv("PLATFORM_API_TOKENS", raising=False)
     # no git repo yet -> explicit 409, then a temp git init makes the local PR flow work
     assert client.post("/v1/agents/claim-triage/propose", json={"branch": "feat/triage", "title": "t"}).status_code == 409
     import subprocess
