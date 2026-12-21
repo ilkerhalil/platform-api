@@ -346,10 +346,12 @@ def publish_agent(agent: str, body: PublishIn) -> dict[str, Any]:
     except PackageError as exc:
         raise HTTPException(status_code=404, detail={"error": "agent_package_not_found", "message": str(exc)}) from exc
     eval_result = body.eval_result
-    required = {"suite", "success_rate", "total_cases", "dataset_hash", "harness_version", "started_at", "finished_at", "suites", "attestation"}
+    required = {"suite", "success_rate", "total_cases", "dataset_hash", "harness_version", "started_at", "finished_at", "suites", "attestation", "package_digest"}
     missing = sorted(required - set(eval_result))
     if missing:
         raise HTTPException(status_code=422, detail={"error": "eval_evidence_incomplete", "missing": missing})
+    if eval_result.get("package_digest") != package["package_digest"]:
+        raise HTTPException(status_code=422, detail={"error": "eval_content_mismatch", "expected": package["package_digest"], "got": eval_result.get("package_digest")})
 
     tenant = _docket_tenant()
     manifest = docket_manifest(package, tenant=tenant)

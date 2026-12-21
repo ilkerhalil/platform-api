@@ -153,11 +153,13 @@ def test_test_environment_skips_docket_resolve(monkeypatch):
 
 def test_publish_requires_signed_evidence_and_docket(tmp_path, monkeypatch):
     client = _client(tmp_path, monkeypatch)
+    pkg_digest = api.load_package(api._catalog_dir(), "claim-triage")["package_digest"]
     res = client.post("/v1/agents/claim-triage/publish", json={"eval_result": {"suite": "claim-triage-v1"}})
     assert res.status_code == 422
     assert res.json()["detail"]["error"] == "eval_evidence_incomplete"
     full = {"suite": "claim-triage-v1", "success_rate": 1.0, "total_cases": 3,
-            "dataset_hash": "sha256:" + "a" * 64, "harness_version": "docket-evalkit-0.1.3",
+            "package_digest": pkg_digest,
+            "dataset_hash": "sha256:" + "a" * 64, "harness_version": "docket-evalkit-0.1.4",
             "started_at": "2026-12-21T08:00:00+00:00", "finished_at": "2026-12-21T08:01:00+00:00",
             "suites": {"regression-core": {"passed": True}}, "attestation": {"signature": "x", "signed_hash": "y"}}
     assert client.post("/v1/agents/claim-triage/publish", json={"eval_result": full}).status_code == 503
@@ -165,6 +167,7 @@ def test_publish_requires_signed_evidence_and_docket(tmp_path, monkeypatch):
 
 def test_publish_flow_creates_validates_and_promotes(tmp_path, monkeypatch):
     client = _client(tmp_path, monkeypatch)
+    pkg_digest = api.load_package(api._catalog_dir(), "claim-triage")["package_digest"]
 
     class Resp:
         def __init__(self, status, body):
@@ -190,7 +193,8 @@ def test_publish_flow_creates_validates_and_promotes(tmp_path, monkeypatch):
 
     monkeypatch.setattr(api, "_docket_request", fake_request)
     full = {"suite": "claim-triage-v1", "success_rate": 1.0, "total_cases": 3,
-            "dataset_hash": "sha256:" + "a" * 64, "harness_version": "docket-evalkit-0.1.3",
+            "package_digest": pkg_digest,
+            "dataset_hash": "sha256:" + "a" * 64, "harness_version": "docket-evalkit-0.1.4",
             "started_at": "2026-12-21T08:00:00+00:00", "finished_at": "2026-12-21T08:01:00+00:00",
             "suites": {"regression-core": {"passed": True}}, "attestation": {"signature": "x", "signed_hash": "y"}}
     out = client.post("/v1/agents/claim-triage/publish", json={"eval_result": full, "promote": True, "env": "pilot"})
