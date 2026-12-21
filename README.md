@@ -2,7 +2,7 @@
 
 Tek çağırma sözleşmesi, iş durumu ve self-servis yayın hattı.
 
-- `POST /v1/tasks` `{request_no, agent, input, caller, environment, pilot_group}`: aynı `request_no` ikinci kez gelirse aynı görevi döner (200, `replayed: true`), ikinci çalışma açmaz (201 değilse hata).
+- `POST /v1/tasks` `{request_no, agent, input, caller, environment, pilot_group, session_id?}`: aynı `request_no` ikinci kez gelirse aynı görevi döner (200, `replayed: true`), ikinci çalışma açmaz (201 değilse hata).
 - `GET /v1/tasks/{task_id}` (alya `trace_id`), `GET /v1/tasks`, `POST /v1/tasks/{task_id}/cancel`.
 - Durumlar: `sirada, calisiyor, onaylaniyor, onay_bekliyor, tamamlandi, insana_aktarildi, iptal_edildi, durduruldu, basarisiz`; A2A eşlemesi `a2a_state` alanında. Onay kararı atomik CAS ile alınır; yarışı kaybeden istek `409 approval_in_progress` döner.
 - Agent paketi `CATALOG_DIR` altından yüklenir; `package_digest` çalışma kaydına girer.
@@ -19,4 +19,5 @@ Tek çağırma sözleşmesi, iş durumu ve self-servis yayın hattı.
 - `DOCKET_URL` (+ `DOCKET_API_KEY`, `DOCKET_TENANT`, `DOCKET_ENV`) ayarlıysa çalışma öncesi docket resolve çağrılır; resolve olmuyorsa 409/503 fail-closed. `environment: "test"` bu kontrolü atlar (taslak paket eval hattında çalışabilsin); pilot/canlı için resolve zorunludur.
 - CORS açıktır (console ayrı porttan çağırır).
 - Kalıcılık: `PLATFORM_API_DB` (SQLite).
-- Test: `.venv/bin/pytest platform-api/tests -q`.
+- Kuyruk env: `QUEUE_CONCURRENCY` (varsayılan 6, 1..32); `GET /v1/queue` ekip kapsamlı bekleyen listesi/pozisyon döner.
+- Test: `.venv/bin/pytest platform-api/tests -q` (22 test).
