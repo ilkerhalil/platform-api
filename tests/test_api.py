@@ -363,7 +363,13 @@ def test_publish_requires_signed_evidence_and_docket(tmp_path, monkeypatch):
             "dataset_hash": "sha256:" + "a" * 64, "harness_version": "docket-evalkit-0.1.4",
             "started_at": "2026-12-21T08:00:00+00:00", "finished_at": "2026-12-21T08:01:00+00:00",
             "suites": {"regression-core": {"passed": True}}, "attestation": {"signature": "x", "signed_hash": "y"}}
-    assert client.post("/v1/agents/claim-triage/publish", json={"eval_result": full}).status_code == 503
+    pending = client.post("/v1/agents/claim-triage/publish", json={"eval_result": full})
+    assert pending.status_code == 202 and pending.json()["status"] == "onay_bekliyor"
+    pid = pending.json()["promotion_id"]
+    denied = client.post(f"/v1/promotions/{pid}/approve", json={"approver": "risk-approver"})
+    assert denied.status_code == 503 and denied.json()["detail"]["error"] == "docket_not_configured"
+    still = client.get(f"/v1/promotions/{pid}").json()
+    assert still["status"] == "onay_bekliyor" and still["approver"] is None
 
 
 def test_publish_flow_creates_validates_and_promotes(tmp_path, monkeypatch):
@@ -398,12 +404,70 @@ def test_publish_flow_creates_validates_and_promotes(tmp_path, monkeypatch):
             "dataset_hash": "sha256:" + "a" * 64, "harness_version": "docket-evalkit-0.1.4",
             "started_at": "2026-12-21T08:00:00+00:00", "finished_at": "2026-12-21T08:01:00+00:00",
             "suites": {"regression-core": {"passed": True}}, "attestation": {"signature": "x", "signed_hash": "y"}}
-    out = client.post("/v1/agents/claim-triage/publish", json={"eval_result": full, "promote": True, "env": "pilot"})
+    pending = client.post("/v1/agents/claim-triage/publish", json={"eval_result": full, "promote": True, "env": "pilot"})
+    assert pending.status_code == 202, pending.text
+    assert pending.json()["status"] == "onay_bekliyor" and pending.json()["promotion_id"].startswith("prm_")
+    assert calls == []  # no docket mutation before a human approves
+    pid = pending.json()["promotion_id"]
+    out = client.post(f"/v1/promotions/{pid}/approve", json={"approver": "risk-approver"})
     assert out.status_code == 200, out.text
     data = out.json()
     assert data["state"] == "candidate" and data["already_published"] is False
+    assert data["promotion_id"] == pid and data["approval_status"] == "onaylandi"
     assert [c[0] for c in calls] == ["GET", "POST", "POST", "POST", "POST"]
     assert calls[-1][1].endswith(":promote")
+    listed = client.get("/v1/promotions?status=onaylandi").json()
+    assert listed["total"] == 1 and listed["promotions"][0]["approver"] == "risk-approver"
+
+
+def test_promotion_reject_and_team_scope(tmp_path, monkeypatch):
+    client = _client(tmp_path, monkeypatch)
+    pkg_digest = api.load_package(api._catalog_dir(), "claim-triage")["package_digest"]
+    full = {"suite": "claim-triage-v1", "success_rate": 1.0, "total_cases": 3,
+            "package_digest": pkg_digest,
+            "dataset_hash": "sha256:" + "a" * 64, "harness_version": "docket-evalkit-0.1.4",
+            "started_at": "2026-12-21T08:00:00+00:00", "finished_at": "2026-12-21T08:01:00+00:00",
+            "suites": {"regression-core": {"passed": True}}, "attestation": {"signature": "x", "signed_hash": "y"}}
+    monkeypatch.setenv("PLATFORM_API_TOKENS", json.dumps({"tok-owner": {"team": "claims-team"}, "tok-other": {"team": "claims-b"}}))
+    headers = {"Authorization": "Bearer tok-owner"}
+    pending = client.post("/v1/agents/claim-triage/publish", json={"eval_result": full, "requested_by": "editor-1"},
+                          headers=headers)
+    assert pending.status_code == 202
+    pid = pending.json()["promotion_id"]
+    assert pending.json()["requested_by"] == "editor-1"
+    again = client.post("/v1/agents/claim-triage/publish", json={"eval_result": full}, headers=headers)
+    assert again.status_code == 202 and again.json()["promotion_id"] == pid  # no duplicate pending request
+    assert client.get("/v1/promotions", headers={"Authorization": "Bearer tok-other"}).json()["total"] == 0
+    assert client.get(f"/v1/promotions/{pid}", headers={"Authorization": "Bearer tok-other"}).status_code == 403
+    assert client.post(f"/v1/promotions/{pid}/reject", json={"approver": "x"},
+                       headers={"Authorization": "Bearer tok-other"}).status_code == 403
+    rejected = client.post(f"/v1/promotions/{pid}/reject", json={"approver": "risk-approver", "reason": "risk"},
+                           headers=headers)
+    assert rejected.status_code == 200 and rejected.json()["status"] == "reddedildi"
+    assert client.post(f"/v1/promotions/{pid}/approve", json={"approver": "risk-approver"},
+                       headers=headers).status_code == 409
+    assert client.get("/v1/promotions?status=onay_bekliyor", headers=headers).json()["total"] == 0
+
+
+def test_promotion_blocks_when_package_changed_after_request(tmp_path, monkeypatch):
+    import shutil as _shutil
+    from pathlib import Path
+    client = _client(tmp_path, monkeypatch)
+    dst = tmp_path / "agent-catalog"
+    _shutil.copytree(Path(__file__).resolve().parents[2] / "agent-catalog", dst,
+                     ignore=_shutil.ignore_patterns(".git", "__pycache__"))
+    monkeypatch.setenv("CATALOG_DIR", str(dst))
+    pkg_digest = api.load_package(api._catalog_dir(), "claim-triage")["package_digest"]
+    full = {"suite": "claim-triage-v1", "success_rate": 1.0, "total_cases": 3,
+            "package_digest": pkg_digest,
+            "dataset_hash": "sha256:" + "a" * 64, "harness_version": "docket-evalkit-0.1.4",
+            "started_at": "2026-12-21T08:00:00+00:00", "finished_at": "2026-12-21T08:01:00+00:00",
+            "suites": {"regression-core": {"passed": True}}, "attestation": {"signature": "x", "signed_hash": "y"}}
+    pid = client.post("/v1/agents/claim-triage/publish", json={"eval_result": full}).json()["promotion_id"]
+    assert client.post("/v1/agents/claim-triage/draft", json={"prompt": "değişti"}).status_code == 200
+    blocked = client.post(f"/v1/promotions/{pid}/approve", json={"approver": "risk-approver"})
+    assert blocked.status_code == 409 and blocked.json()["detail"]["error"] == "package_changed"
+    assert client.get(f"/v1/promotions/{pid}").json()["status"] == "onay_bekliyor"
 
 
 def test_unknown_agent_404_and_cancel_marks_task(tmp_path, monkeypatch):

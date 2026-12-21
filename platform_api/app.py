@@ -90,6 +90,26 @@ def _connect() -> sqlite3.Connection:
             parent_trace_id TEXT,
             chain_json TEXT
         );
+        CREATE TABLE IF NOT EXISTS promotion (
+            promotion_id TEXT PRIMARY KEY,
+            agent TEXT NOT NULL,
+            version TEXT NOT NULL,
+            package_digest TEXT NOT NULL,
+            evals_digest TEXT,
+            eval_result_json TEXT NOT NULL,
+            git_commit TEXT,
+            env TEXT NOT NULL,
+            region TEXT NOT NULL,
+            canary_weight INTEGER NOT NULL DEFAULT 0,
+            team TEXT,
+            requested_by TEXT,
+            status TEXT NOT NULL,
+            approver TEXT,
+            reason TEXT,
+            publish_result_json TEXT,
+            created_at REAL NOT NULL,
+            decided_at REAL
+        );
         """
     )
     columns = [r[1] for r in con.execute("PRAGMA table_info(task)").fetchall()]
@@ -180,6 +200,35 @@ class PublishIn(BaseModel):
     env: str = "pilot"
     region: str = "default"
     canary_weight: int = 0
+    requested_by: str | None = None
+
+
+class PromotionDecisionIn(BaseModel):
+    approver: str = Field(min_length=1)
+    reason: str | None = None
+
+
+def _promotion_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "promotion_id": row["promotion_id"],
+        "agent": row["agent"],
+        "version": row["version"],
+        "package_digest": row["package_digest"],
+        "evals_digest": row["evals_digest"],
+        "env": row["env"],
+        "region": row["region"],
+        "canary_weight": row["canary_weight"],
+        "team": row["team"],
+        "requested_by": row["requested_by"],
+        "status": row["status"],
+        "approver": row["approver"],
+        "reason": row["reason"],
+        "created_at": row["created_at"],
+        "decided_at": row["decided_at"],
+        "eval_success_rate": json.loads(row["eval_result_json"]).get("success_rate"),
+        "eval_total_cases": json.loads(row["eval_result_json"]).get("total_cases"),
+        "publish_result": json.loads(row["publish_result_json"]) if row["publish_result_json"] else None,
+    }
 
 
 def _docket_headers() -> dict[str, str]:
@@ -658,24 +707,10 @@ def get_agent_package(agent: str, request: Request) -> dict[str, Any]:
     }
 
 
-@app.post("/v1/agents/{agent}/publish")
-def publish_agent(agent: str, body: PublishIn, request: Request) -> dict[str, Any]:
-    """Publish a catalog package to docket: agent → version → signed eval → promote."""
-    try:
-        package = load_package(_catalog_dir(), agent)
-    except PackageError as exc:
-        raise HTTPException(status_code=404, detail={"error": "agent_package_not_found", "message": str(exc)}) from exc
-    team = _team_of(request)
-    if team is not None and team != package["owner"]:
-        raise HTTPException(status_code=403, detail={"error": "team_scope_denied", "owner": package["owner"]})
-    eval_result = body.eval_result
-    required = {"suite", "success_rate", "total_cases", "dataset_hash", "harness_version", "started_at", "finished_at", "suites", "attestation", "package_digest"}
-    missing = sorted(required - set(eval_result))
-    if missing:
-        raise HTTPException(status_code=422, detail={"error": "eval_evidence_incomplete", "missing": missing})
-    if eval_result.get("package_digest") != package["package_digest"]:
-        raise HTTPException(status_code=422, detail={"error": "eval_content_mismatch", "expected": package["package_digest"], "got": eval_result.get("package_digest")})
-
+def _publish_to_docket(package: dict[str, Any], agent: str, eval_result: dict[str, Any], *,
+                       git_commit: str | None, promote: bool, env: str, region: str,
+                       canary_weight: int) -> dict[str, Any]:
+    """Create the docket agent/version, validate the signed eval and optionally promote."""
     tenant = _docket_tenant()
     manifest = docket_manifest(package, tenant=tenant)
     if eval_result.get("suite") != manifest["evals"]["suite"]:
@@ -696,7 +731,7 @@ def publish_agent(agent: str, body: PublishIn, request: Request) -> dict[str, An
 
     existing = False
     res = _docket_request("POST", f"/v1/agents/{tenant}/{agent}/versions", {
-        "manifest": manifest, "git_commit": body.git_commit,
+        "manifest": manifest, "git_commit": git_commit,
     })
     if res.status_code == 201:
         state = "draft"
@@ -719,9 +754,9 @@ def publish_agent(agent: str, body: PublishIn, request: Request) -> dict[str, An
         state = res.json().get("state", "validated")
 
     promotion = None
-    if body.promote and state not in {"candidate", "active"}:
+    if promote and state not in {"candidate", "active"}:
         res = _docket_request("POST", f"/v1/agents/{tenant}/{agent}/versions/{semver}:promote", {
-            "env": body.env, "region": body.region, "canary_weight": body.canary_weight,
+            "env": env, "region": region, "canary_weight": canary_weight,
         })
         if res.status_code not in (200, 201):
             raise _docket_error(res, "promote_version")
@@ -741,6 +776,186 @@ def publish_agent(agent: str, body: PublishIn, request: Request) -> dict[str, An
         "already_published": existing,
         "agent_detail_state": agent_detail.get("state") if isinstance(agent_detail, dict) else None,
     }
+
+
+def _pending_publish_response(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "tenant": _docket_tenant(),
+        "agent": row["agent"],
+        "version": row["version"],
+        "package_digest": row["package_digest"],
+        "evals_digest": row["evals_digest"],
+        "eval_success_rate": json.loads(row["eval_result_json"]).get("success_rate"),
+        "eval_total_cases": json.loads(row["eval_result_json"]).get("total_cases"),
+        "state": "draft",
+        "promotion": None,
+        "already_published": False,
+        "agent_detail_state": None,
+        "status": "onay_bekliyor",
+        "approval_required": True,
+        "promotion_id": row["promotion_id"],
+        "requested_by": row["requested_by"],
+    }
+
+
+@app.post("/v1/agents/{agent}/publish")
+def publish_agent(agent: str, body: PublishIn, request: Request) -> Any:
+    """Publish a catalog package: drafts create a pending promotion approval; approve executes docket."""
+    try:
+        package = load_package(_catalog_dir(), agent)
+    except PackageError as exc:
+        raise HTTPException(status_code=404, detail={"error": "agent_package_not_found", "message": str(exc)}) from exc
+    team = _team_of(request)
+    if team is not None and team != package["owner"]:
+        raise HTTPException(status_code=403, detail={"error": "team_scope_denied", "owner": package["owner"]})
+    eval_result = body.eval_result
+    required = {"suite", "success_rate", "total_cases", "dataset_hash", "harness_version", "started_at", "finished_at", "suites", "attestation", "package_digest"}
+    missing = sorted(required - set(eval_result))
+    if missing:
+        raise HTTPException(status_code=422, detail={"error": "eval_evidence_incomplete", "missing": missing})
+    if eval_result.get("package_digest") != package["package_digest"]:
+        raise HTTPException(status_code=422, detail={"error": "eval_content_mismatch", "expected": package["package_digest"], "got": eval_result.get("package_digest")})
+    manifest = docket_manifest(package, tenant=_docket_tenant())
+    if eval_result.get("suite") != manifest["evals"]["suite"]:
+        raise HTTPException(status_code=422, detail={"error": "eval_suite_mismatch", "expected": manifest["evals"]["suite"], "got": eval_result.get("suite")})
+
+    if body.promote:
+        claims = getattr(request.state, "token_claims", None) or {}
+        requested_by = body.requested_by or claims.get("sub") or request.headers.get("x-user") or "platform-api"
+        con = _connect()
+        try:
+            row = con.execute(
+                "SELECT * FROM promotion WHERE agent=? AND version=? AND package_digest=? AND env=? AND status='onay_bekliyor' ORDER BY created_at DESC LIMIT 1",
+                (agent, package["version"], package["package_digest"], body.env),
+            ).fetchone()
+            if row is None:
+                pid = "prm_" + uuid.uuid4().hex[:12]
+                con.execute(
+                    """INSERT INTO promotion (promotion_id,agent,version,package_digest,evals_digest,eval_result_json,
+                                              git_commit,env,region,canary_weight,team,requested_by,status,created_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (pid, agent, package["version"], package["package_digest"], package["evals_digest"],
+                     json.dumps(eval_result, ensure_ascii=False), body.git_commit, body.env, body.region,
+                     body.canary_weight, team, requested_by, "onay_bekliyor", time.time()),
+                )
+                con.commit()
+                row = con.execute("SELECT * FROM promotion WHERE promotion_id=?", (pid,)).fetchone()
+            return JSONResponse(status_code=202, content=_pending_publish_response(row))
+        finally:
+            con.close()
+
+    return _publish_to_docket(package, agent, eval_result, git_commit=body.git_commit, promote=False,
+                              env=body.env, region=body.region, canary_weight=body.canary_weight)
+
+
+@app.get("/v1/promotions")
+def list_promotions(request: Request, status: str | None = None, limit: int = 100) -> dict[str, Any]:
+    team = _team_of(request)
+    con = _connect()
+    try:
+        clauses, params = [], []
+        if team is not None:
+            clauses.append("team=?")
+            params.append(team)
+        if status:
+            clauses.append("status=?")
+            params.append(status)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = con.execute(
+            f"SELECT * FROM promotion{where} ORDER BY created_at DESC LIMIT ?", (*params, max(1, min(limit, 200)))
+        ).fetchall()
+        return {"promotions": [_promotion_dict(r) for r in rows], "total": len(rows)}
+    finally:
+        con.close()
+
+
+@app.get("/v1/promotions/{promotion_id}")
+def get_promotion(promotion_id: str, request: Request) -> dict[str, Any]:
+    team = _team_of(request)
+    con = _connect()
+    try:
+        row = con.execute("SELECT * FROM promotion WHERE promotion_id=?", (promotion_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail={"error": "promotion_not_found"})
+        if team is not None and row["team"] != team:
+            raise HTTPException(status_code=403, detail={"error": "team_scope_denied"})
+        return _promotion_dict(row)
+    finally:
+        con.close()
+
+
+@app.post("/v1/promotions/{promotion_id}/approve")
+def approve_promotion(promotion_id: str, body: PromotionDecisionIn, request: Request) -> dict[str, Any]:
+    """Human approval gate: claim the pending promotion, then run the docket publish+promote."""
+    team = _team_of(request)
+    con = _connect()
+    try:
+        row = con.execute("SELECT * FROM promotion WHERE promotion_id=?", (promotion_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail={"error": "promotion_not_found"})
+        if team is not None and row["team"] != team:
+            raise HTTPException(status_code=403, detail={"error": "team_scope_denied"})
+        claimed = con.execute(
+            "UPDATE promotion SET status='onaylaniyor', approver=?, decided_at=? WHERE promotion_id=? AND status='onay_bekliyor'",
+            (body.approver, time.time(), promotion_id),
+        )
+        if claimed.rowcount == 0:
+            con.rollback()
+            raise HTTPException(status_code=409, detail={"error": "promotion_not_pending", "status": row["status"]})
+        con.commit()
+    finally:
+        con.close()
+    try:
+        package = load_package(_catalog_dir(), row["agent"])
+        if package["package_digest"] != row["package_digest"]:
+            raise HTTPException(status_code=409, detail={"error": "package_changed", "expected": row["package_digest"],
+                                                        "current": package["package_digest"]})
+        result = _publish_to_docket(package, row["agent"], json.loads(row["eval_result_json"]),
+                                    git_commit=row["git_commit"], promote=True, env=row["env"],
+                                    region=row["region"], canary_weight=row["canary_weight"])
+    except Exception as exc:  # noqa: BLE001 - release the claim so a human can retry
+        con = _connect()
+        try:
+            con.execute("UPDATE promotion SET status='onay_bekliyor', approver=NULL, decided_at=NULL WHERE promotion_id=? AND status='onaylaniyor'",
+                        (promotion_id,))
+            con.commit()
+        finally:
+            con.close()
+        if isinstance(exc, HTTPException):
+            raise
+        raise HTTPException(status_code=500, detail={"error": "promotion_publish_failed", "message": str(exc)[:200]}) from exc
+    con = _connect()
+    try:
+        con.execute("UPDATE promotion SET status='onaylandi', publish_result_json=?, decided_at=? WHERE promotion_id=?",
+                    (json.dumps(result, ensure_ascii=False), time.time(), promotion_id))
+        con.commit()
+    finally:
+        con.close()
+    return {**result, "promotion_id": promotion_id, "approval_status": "onaylandi", "approved_by": body.approver}
+
+
+@app.post("/v1/promotions/{promotion_id}/reject")
+def reject_promotion(promotion_id: str, body: PromotionDecisionIn, request: Request) -> dict[str, Any]:
+    team = _team_of(request)
+    con = _connect()
+    try:
+        row = con.execute("SELECT * FROM promotion WHERE promotion_id=?", (promotion_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail={"error": "promotion_not_found"})
+        if team is not None and row["team"] != team:
+            raise HTTPException(status_code=403, detail={"error": "team_scope_denied"})
+        claimed = con.execute(
+            "UPDATE promotion SET status='reddedildi', approver=?, reason=?, decided_at=? WHERE promotion_id=? AND status='onay_bekliyor'",
+            (body.approver, body.reason, time.time(), promotion_id),
+        )
+        if claimed.rowcount == 0:
+            con.rollback()
+            raise HTTPException(status_code=409, detail={"error": "promotion_not_pending", "status": row["status"]})
+        con.commit()
+        row = con.execute("SELECT * FROM promotion WHERE promotion_id=?", (promotion_id,)).fetchone()
+        return _promotion_dict(row)
+    finally:
+        con.close()
 
 
 @app.post("/v1/tasks")
