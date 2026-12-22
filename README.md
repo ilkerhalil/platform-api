@@ -1,23 +1,68 @@
 # platform-api
 
-Tek çağırma sözleşmesi, iş durumu ve self-servis yayın hattı.
+Entry point of the agent platform: it accepts runs, keeps their state, signs run tokens, streams
+run events and bridges to docket. The endpoints are in `openapi.json`; the rules shared between
+services are in `platform-ops/CONTRACTS.md`.
 
-- `POST /v1/tasks` `{request_no, agent, input, caller, environment, pilot_group, session_id?}`: aynı `request_no` ikinci kez gelirse aynı görevi döner (200, `replayed: true`), ikinci çalışma açmaz (201 değilse hata).
-- `GET /v1/tasks/{task_id}` (alya `trace_id`), `GET /v1/tasks`, `POST /v1/tasks/{task_id}/cancel`.
-- Durumlar: `sirada, calisiyor, onaylaniyor, onay_bekliyor, tamamlandi, insana_aktarildi, iptal_edildi, durduruldu, basarisiz`; A2A eşlemesi `a2a_state` alanında. Onay kararı atomik CAS ile alınır; yarışı kaybeden istek `409 approval_in_progress` döner.
-- Agent paketi `CATALOG_DIR` altından yüklenir; `package_digest` çalışma kaydına girer.
-- Self-servis: `GET /v1/agents/{agent}/package` (prompt/skill okuma; ekip sahipliği), `POST /v1/agents/{agent}/draft` (prompt/skill; opsiyonel `expected_digest` → `409 digest_conflict`), `POST /v1/agents/{agent}/propose` (geçici git worktree + branch/commit; GitHub env varsa PR), `POST /v1/agents/{agent}/eval` (platform kendi üzerinde imzalı docket-evalkit çalıştırır), `POST /v1/agents/{agent}/publish` (promote=true ise onay bekleyen yayın isteği döner; onay sonrası docket agent/sürüm/validate/promote). Tüm agent uçları takım sahipliğiyle sınırlıdır.
-- `POST /v1/agents/{agent}/publish` `{eval_result, git_commit?, promote?, env?, region?}`: with `promote=true` it creates a **pending promotion approval** and returns `202` (no docket mutation yet); the human approves with `POST /v1/promotions/{id}/approve` `{approver}`, which runs docket agent/version/validate/promote idempotently (`already_published`). `promote=false` publishes/validates without promotion. `GET /v1/promotions[?status=]`, `GET /v1/promotions/{id}`, `POST /v1/promotions/{id}/reject` `{approver, reason?}`. Approval is CAS-claimed; failed docket calls release the claim; `409 package_changed` if the catalog changed after request. Kanıt eksik/imzasızsa 422.
-- `POST /v1/tasks` gövdeleri opsiyonel `session_id` taşır; görev yanıtı ve `_task_dict` alanı `session_id` döner; runtime payload'ına geçirilir. Akış uçları `session_id`'i alt adımlara taşır.
-- `POST /v1/tasks/{task_id}/approve` `{approver}`: onay bekleyen görevin aracı için gateway'de tek kullanımlık onay oluşturur (`GATEWAY_URL`, opsiyonel `GATEWAY_APPROVAL_TOKEN`), runtime'ı `resume` eder; `POST /v1/tasks/{task_id}/deny` `{approver, reason?}` → `reddedildi`. `DOCKET_URL` varsa docket runtime approval kaydı da oluşturulur/karara bağlanır.
-- Akış: `GET /v1/flows` (paketlerdeki `flow.yaml` tanımları; takım sahibi filtresi), `POST /v1/flows/{flow}/run` `{request_no, input, caller?, environment?, pilot_group?}` → `202`; adımlar `{{input}}`, `{{prev}}`, `{{steps.<id>}}` şablonlarıyla sıralı alt görev olarak çalışır (`parent_trace_id` = akış trace'i), `on_success`/`on_failure`, `max_steps` ve döngü koruması; görev yanıtı `flow_name` + `flow_steps` taşır. Bir adım `parallel: [{id, agent, input}]` ise dallar **eşzamanlı** çalışır; adım ancak tüm dallar başarılıysa `on_success`'e geçer, `{{steps.<dal-id>}}` sonuçları birleştirir; `max_steps` dalları ayrı sayar; iptal tüm bekleyen dalları iptal eder.
-- Kuyruk: görevler önce `sirada` olarak FIFO kuyruğa girer; `QUEUE_CONCURRENCY` (varsayılan 6, 1..32) kadar görev aynı anda çalışır. `GET /v1/queue` ekip kapsamlı bekleyen listesi + pozisyon + `active/queued/concurrency` döner. Bekleyen görev iptal edilirse hiç başlamaz; `payload_json` ile yeniden başlatmada `sirada` görevler kuyruğa geri alınır. Akış dalları da bu kuyruğu kullanır (paralel akış için `QUEUE_CONCURRENCY ≥ 2`).
-- `POST /v1/webhooks/{source}`: `X-Hub-Signature-256` / `X-Signature` HMAC (`WEBHOOK_SECRET` zorunlu); `request_no` yoksa `X-GitHub-Delivery` / `X-Jira-Webhook-Id` kullanılır; aynı teslimat tekrar geldiğinde aynı görev döner.
-- `PLATFORM_API_TOKENS` (`{"token":{"team":"..."}}`) ekip sınırı: görev listeleme/okuma/iptal/onay yalnız kendi ekibi; `TEAM_QUOTAS` (`{"team":N}`) aktif (`sirada`, `calisiyor`) görev kotası; `GET /v1/fleet` ekip özeti; `GET /v1/tasks/{task_id}/trace` trace satırları (A2A alt span'ları dahil).
-- A2A: `agent.peer_call` aracı `parent_trace_id` + `chain` ile alt görev açar; döngü (`a2a_cycle`) ve derinlik ≥4 (`a2a_depth_exceeded`) reddedilir.
-- Kimlik: `POST /v1/tokens/exchange` `{subject_token, audience, scope?, agent?}` → 300 sn `iss=platform-api`, `act` claim'li HS256 JWT; `POST /v1/tokens/verify`. Exchange edilen JWT `Authorization: Bearer` olarak kabul edilir (`aud=PLATFORM_API_AUDIENCE`, varsayılan `platform-api`; `exp`, `iss`, `team`, `scope` ve `agent` kontrol edilir); statik servis token'ları çalışmaya devam eder.
-- `DOCKET_URL` (+ `DOCKET_API_KEY`, `DOCKET_TENANT`, `DOCKET_ENV`) ayarlıysa çalışma öncesi docket resolve çağrılır; resolve olmuyorsa 409/503 fail-closed. `environment: "test"` bu kontrolü atlar (taslak paket eval hattında çalışabilsin); pilot/canlı için resolve zorunludur.
-- CORS açıktır (console ayrı porttan çağırır).
-- Kalıcılık: `PLATFORM_API_DB` (SQLite).
-- Kuyruk env: `QUEUE_CONCURRENCY` (varsayılan 6, 1..32); `GET /v1/queue` ekip kapsamlı bekleyen listesi/pozisyon döner.
-- Test: `.venv/bin/pytest platform-api/tests -q` (22 test).
+```
+platform_api/api/      FastAPI endpoints
+platform_api/worker/   one job per run: start the box through runtime-controller, watch it
+platform_api/db/       models, the one status transition function, Alembic migrations
+platform_api/bridges/  docket and runtime-controller clients
+```
+
+## Run
+
+API, worker and schema migration are the same image:
+
+```
+docker build --build-context contracts=../platform-ops/contracts -t platform-api .
+docker run --env-file <file> platform-api alembic upgrade head
+docker run --env-file <file> -p 8401:8401 platform-api
+docker run --env-file <file> platform-api python -m platform_api.worker
+```
+
+| Variable (`PLATFORM_` prefix) | Meaning |
+|---|---|
+| `DATABASE_URL` | `postgresql+psycopg://...`, an own database, never docket's |
+| `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_JWKS_URL` | corporate identity provider |
+| `OIDC_ALGORITHMS` | JSON list, default `["RS256","ES256"]` |
+| `RUN_TOKEN_KEY_FILE` | P-256 private key (PEM), mounted from the vault |
+| `RUN_TOKEN_PREVIOUS_KEY_FILES` | JSON list of older or next keys, published and accepted |
+| `PSEUDONYM_KEY` | key of the subject pseudonym; changing it changes every pseudonym |
+| `DOCKET_URL`, `DOCKET_AUDIENCE` | docket, audience default `docket` |
+| `RUNTIME_URL`, `RUNTIME_TOKEN` | runtime-controller |
+| `MAX_SECONDS`, `MAX_STEPS` | run limits, default 900 and 50 |
+| `WORKER_CONCURRENCY` | runs one worker watches at once, default 50 |
+| `POLL_SECONDS`, `HEARTBEAT_TIMEOUT_SECONDS`, `STALLED_WORKER_SECONDS` | 2, 60, 30 |
+
+Every variable without a default is required; authentication cannot be switched off.
+
+**Key rotation:** add the new key to `RUN_TOKEN_PREVIOUS_KEY_FILES` everywhere (published first),
+then make it `RUN_TOKEN_KEY_FILE` and keep the old one in the list for at least `MAX_SECONDS`.
+
+**docket** verifies the platform as an OIDC issuer, so its audit log names the person:
+
+```
+OIDC_ISSUER=platform-api
+OIDC_AUDIENCE=docket
+OIDC_JWKS_URL=http://platform-api:8401/.well-known/jwks.json
+```
+
+Platform role `developer` becomes docket `publisher`, `security` stays `security`; `resolve` is
+made as `platform-api` with the role `runtime`.
+
+**Sequential runs:** runs whose input names the same repository (`input.repo`) execute one at a
+time within a tenant.
+
+## Develop
+
+```
+uv sync
+uv run pytest        # needs PostgreSQL; TEST_DATABASE_URL, its public schema is dropped
+uv run ruff check . && uv run mypy
+uv run python scripts/export_openapi.py    # after changing an endpoint
+```
+
+`tests/test_docket_real.py` runs against a real docket when `DOCKET_BIN` and
+`DOCKET_DATABASE_URL` are set.

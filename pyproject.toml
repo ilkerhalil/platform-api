@@ -1,20 +1,51 @@
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling"]
+build-backend = "hatchling.build"
 
 [project]
 name = "platform-api"
-version = "0.1.0"
-description = "Agent platform stage 1: task contract, idempotency and docket publish"
-requires-python = ">=3.11"
-dependencies = ["fastapi>=0.110", "uvicorn>=0.27", "pydantic>=2.6", "httpx>=0.27", "agent-catalog>=0.1.0"]
+version = "0.2.0"
+description = "Entry point of the agent platform: runs, run tokens, run events and the docket bridge"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+    "sqlalchemy[asyncio]>=2.0.36",
+    "psycopg[binary,pool]>=3.2",
+    "alembic>=1.14",
+    "procrastinate>=3.12,<3.13",
+    "httpx>=0.27",
+    "pyjwt[crypto]>=2.9",
+    "pydantic-settings>=2.6",
+    "platform-contracts",
+]
 
-[project.optional-dependencies]
-dev = ["pytest>=8"]
+[dependency-groups]
+dev = ["pytest>=8.3", "ruff>=0.7", "mypy>=1.13"]
 
-[tool.setuptools.packages.find]
-include = ["platform_api*"]
+[tool.uv.sources]
+platform-contracts = { path = "../platform-ops/contracts" }
+
+[tool.hatch.build.targets.wheel]
+packages = ["platform_api"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "fastapi.Header"]
+
+[tool.mypy]
+strict = true
+packages = ["platform_api"]
+plugins = ["pydantic.mypy"]

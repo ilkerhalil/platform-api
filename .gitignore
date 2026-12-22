@@ -1,4 +1,6 @@
 __pycache__/
 *.pyc
-*.db
+*.egg-info/
+.venv/
 .env
+*.pem
