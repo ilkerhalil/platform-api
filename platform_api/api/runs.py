@@ -24,6 +24,9 @@ from platform_api.tokens import pseudonym
 
 router = APIRouter(tags=["runs"])
 
+# A viewer only reads.
+MAY_RUN = ("developer", "approver", "security", "service")
+
 # Nothing more will happen without an outside decision.
 SETTLED = TERMINAL | {"waiting_approval", "waiting_input"}
 
@@ -174,6 +177,7 @@ async def invoke(
 ) -> RunOut:
     if tenant != person.tenant:
         raise ApiError(404, "agent_not_found", f"agent {tenant}/{agent} not found")
+    person.require(*MAY_RUN)
     if body.pilot_group is not None and body.pilot_group not in person.groups:
         raise ApiError(403, "not_in_group", "caller is not a member of pilot_group")
     content = {"agent": agent, **body.model_dump()}
@@ -215,6 +219,7 @@ async def get(run_id: str, person: PrincipalDep, services: ServicesDep) -> RunOu
 
 @router.post("/v1/runs/{run_id}:cancel")
 async def cancel(run_id: str, person: PrincipalDep, services: ServicesDep) -> RunOut:
+    person.require(*MAY_RUN)
     async with services.sessions.begin() as session:
         current = await get_run(session, person.tenant, run_id, for_update=True)
         if current is None:

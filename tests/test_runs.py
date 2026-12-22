@@ -259,3 +259,13 @@ def test_a_name_that_could_change_the_docket_url_is_refused(
     response = api.http.get(f"/v1/agents/acme/{name}/versions", headers=api.auth())
     assert response.status_code in (404, 422)
     assert world.docket_calls == []
+
+
+def test_a_viewer_can_read_runs_but_not_start_or_cancel_them(api: Api) -> None:
+    viewer = {"sub": "vera", "roles": ("viewer",)}
+    run_id = api.invoke().json()["run_id"]
+    assert api.run(run_id, **viewer)["status"] == "queued"
+    assert api.invoke(who=viewer).status_code == 403
+    response = api.http.post(f"/v1/runs/{run_id}:cancel", headers=api.auth(**viewer))
+    assert response.status_code == 403
+    assert api.run(run_id)["status"] == "queued"
