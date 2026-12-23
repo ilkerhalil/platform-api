@@ -6,7 +6,6 @@ import procrastinate
 from sqlalchemy.ext.asyncio import AsyncSession
 
 RUN_TASK = "platform_api.run_box"
-SCORE_TASK = "platform_api.send_score"
 WEBHOOK_TASK = "platform_api.handle_event"
 
 # Run jobs watch a box for minutes, so everything short has its own queue and worker slots.

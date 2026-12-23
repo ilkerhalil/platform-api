@@ -8,7 +8,6 @@ from cryptography.fernet import Fernet
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from platform_api.bridges.docket import DocketClient
-from platform_api.bridges.langfuse import LangfuseClient
 from platform_api.bridges.runtime import RuntimeClient
 from platform_api.config import Settings
 from platform_api.db.approvals import expire_overdue
@@ -17,14 +16,12 @@ from platform_api.queue import (
     CHILD_QUEUE,
     RUN_QUEUE,
     RUN_TASK,
-    SCORE_TASK,
     SIDE_QUEUE,
     WEBHOOK_TASK,
     queue_app,
 )
 from platform_api.tokens import Signer
 from platform_api.worker.flows import advance_flows
-from platform_api.worker.side import send_score
 from platform_api.worker.tasks import WorkerServices, run_box
 from platform_api.worker.webhooks import handle_event
 
@@ -80,16 +77,6 @@ async def main() -> None:
     async def _run_box(tenant: str, run_id: str) -> None:
         await run_box(services, tenant, run_id)
 
-    langfuse = LangfuseClient(settings)
-
-    @app.task(
-        name=SCORE_TASK,
-        queue=SIDE_QUEUE,
-        retry=procrastinate.RetryStrategy(max_attempts=8, exponential_wait=3),
-    )
-    async def _send_score(feedback_id: str) -> None:
-        await send_score(services.sessions, langfuse, feedback_id)
-
     @app.task(
         name=WEBHOOK_TASK,
         queue=SIDE_QUEUE,
@@ -135,7 +122,6 @@ async def main() -> None:
             for task in background:
                 task.cancel()
             await services.runtime.close()
-            await langfuse.close()
             await services.docket.close()
             await engine.dispose()
 

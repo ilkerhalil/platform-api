@@ -14,7 +14,6 @@ from platform_api.api.runs import load_run
 from platform_api.auth import Principal
 from platform_api.db.models import Feedback
 from platform_api.errors import ApiError
-from platform_api.queue import SCORE_TASK, enqueue_side
 
 router = APIRouter(tags=["feedback"])
 
@@ -89,8 +88,6 @@ async def add_feedback(
                 execution_options={"populate_existing": True},
             )
         ).one()
-        if services.settings.langfuse_url:
-            await enqueue_side(services.queue, session, SCORE_TASK, feedback_id=row.feedback_id)
     return FeedbackOut.model_validate(row, from_attributes=True)
 
 

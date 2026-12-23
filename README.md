@@ -8,7 +8,7 @@ services are in `platform-ops/CONTRACTS.md`.
 platform_api/api/      FastAPI endpoints
 platform_api/worker/   one job per run: start the box through runtime-controller, watch it
 platform_api/db/       models, the one status transition function, Alembic migrations
-platform_api/bridges/  docket, runtime-controller, Langfuse, content store, webhooks, decisions
+platform_api/bridges/  docket, runtime-controller, content store, webhooks, decisions
 ```
 
 ## Run
@@ -45,8 +45,6 @@ docker run --env-file <file> platform-api python -m platform_api.worker
 | `MAX_RUNNING_PER_TEAM` | 10, at least 2 |
 | `MAX_RUNS_PER_TEAM_PER_DAY` | 1000 |
 | `TEAM_LIMITS` | `{}`, JSON such as `{"cards": {"running": 4, "daily": 200}}` |
-| `LANGFUSE_URL` | unset: feedback scores are not sent |
-| `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` | empty |
 | `CONTENT_STORE_URL` | unset: run content answers 503; the store must accept our users' tokens |
 | `GITHUB_WEBHOOK_SECRET`, `JIRA_WEBHOOK_SECRET` | unset: that source is refused |
 | `JIRA_WEBHOOK_MODE` | `signature` (default) or `secret_path`: `/v1/webhooks/jira/<secret>` |

@@ -1,6 +1,5 @@
 """The identity provider, docket and runtime-controller, faked at the HTTP boundary."""
 
-import asyncio
 import json
 import socket
 import threading
@@ -91,9 +90,6 @@ class World:
         self.requests: dict[str, dict[str, Any]] = {}
         self.deleted: list[str] = []
         self.create_status = 201
-        self.scores: list[dict[str, Any]] = []
-        self.score_status = 200
-        self.score_delay = 0.0
         # step_id -> (name, {part: items}), in the order the box wrote them
         self.steps: dict[str, tuple[str, dict[str, list[Any]]]] = {}
         self.reads: list[dict[str, str]] = []
@@ -189,13 +185,6 @@ def fake_app(world: World) -> FastAPI:
             return JSONResponse({"steps": steps})
         step_id, part = rest.strip("/").split("/")
         return JSONResponse({"items": world.steps[step_id][1][part]})
-
-    @app.post("/api/public/scores")
-    async def score(request: Request) -> Response:
-        await asyncio.sleep(world.score_delay)
-        body = await request.json()
-        world.scores.append({**body, "auth": request.headers.get("authorization", "")})
-        return Response(status_code=world.score_status)
 
     @app.post("/v1/boxes")
     async def create_box(request: Request) -> Response:

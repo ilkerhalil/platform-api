@@ -1,15 +1,10 @@
-"""API-11: feedback, its sources, the list CAT-08 reads and the Langfuse score."""
+"""API-11: feedback, its sources and the list CAT-08 reads."""
 
-import base64
-import subprocess
-from collections.abc import Callable
 from typing import Any
 
 import httpx
 
-from platform_api.config import Settings
-from tests.conftest import Api, Workers, until
-from tests.fakes import World
+from tests.conftest import Api
 
 EXPERT = {"sub": "eda", "roles": ("expert",)}
 JUDGE = {"sub": "judge", "roles": ("service",), "client_id": "eval-judge"}
@@ -64,41 +59,3 @@ def test_sources_are_kept_apart(api: Api) -> None:
     assert post(api, run_id, source="user", error_type="boring").status_code == 422
     assert [r["source"] for r in listed(api, "?source=judge")] == ["judge"]
     assert listed(api, "?source=user") == []
-
-
-def test_score_reaches_langfuse_in_the_background(
-    start_api: Callable[[Settings], Api],
-    make_settings: Callable[..., Settings],
-    fakes: tuple[World, str],
-    world: World,
-    workers: Workers,
-) -> None:
-    config = make_settings(
-        langfuse_url=fakes[1], langfuse_public_key="pk-test", langfuse_secret_key="sk-test"
-    )
-    api = start_api(config)
-    workers.config = config
-    worker: subprocess.Popen[bytes] = workers.start()
-    world.score_status = 500
-    world.score_delay = 3
-    run = api.invoke().json()
-    response = post(api, run["run_id"], reason="private words", error_type="unsafe")
-    assert response.status_code == 201 and response.elapsed.total_seconds() < 2
-    until(lambda: world.scores)  # Langfuse refuses, the job comes back
-    world.score_status, world.score_delay = 200, 0
-    until(lambda: len(world.scores) >= 2, timeout=30)
-    score = world.scores[-1]
-    assert score["traceId"] == run["trace_id"]
-    assert (score["name"], score["value"]) == ("feedback_user", "wrong")
-    assert score["id"] == response.json()["feedback_id"]
-    assert score["auth"] == "Basic " + base64.b64encode(b"pk-test:sk-test").decode()
-    assert "private words" not in str(world.scores)
-    assert worker.poll() is None
-
-
-def test_unreachable_langfuse_does_not_fail_feedback(
-    start_api: Callable[[Settings], Api], make_settings: Callable[..., Settings]
-) -> None:
-    api = start_api(make_settings(langfuse_url="http://127.0.0.1:1"))
-    run_id = api.invoke().json()["run_id"]
-    assert post(api, run_id).status_code == 201

@@ -49,11 +49,6 @@ class Settings(BaseSettings):
     litellm_url: str | None = None
     litellm_api_key: SecretStr = SecretStr("")
 
-    # Feedback is also written to Langfuse as a score when this is set.
-    langfuse_url: str | None = None
-    langfuse_public_key: str = ""
-    langfuse_secret_key: SecretStr = SecretStr("")
-
     # Webhooks. A source without a secret is refused.
     github_webhook_secret: SecretStr | None = None
     jira_webhook_secret: SecretStr | None = None
