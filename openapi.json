@@ -2233,6 +2233,16 @@
           "case": {
             "$ref": "#/components/schemas/Case"
           },
+          "checks": {
+            "default": [],
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "maxItems": 20,
+            "title": "Checks",
+            "type": "array"
+          },
           "invented_data": {
             "default": false,
             "title": "Invented Data",

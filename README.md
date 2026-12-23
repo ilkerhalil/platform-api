@@ -34,7 +34,7 @@ docker run --env-file <file> platform-api python -m platform_api.worker
 | `DOCKET_URL`, `DOCKET_AUDIENCE` | docket, audience default `docket` |
 | `RUNTIME_URL`, `RUNTIME_TOKEN` | runtime-controller |
 | `MAX_SECONDS`, `MAX_STEPS` | run limits, default 900 and 50 |
-| `WORKER_CONCURRENCY` | runs one worker watches at once, default 50 |
+| `WORKER_CONCURRENCY` | runs one worker watches at once, default 50. A running run holds one: keep it (times the workers) above the runs that may run at once, teams times their `running` limit; what is over waits in the job queue, holding its team slot |
 | `POLL_SECONDS`, `HEARTBEAT_TIMEOUT_SECONDS`, `STALLED_WORKER_SECONDS` | 2, 60, 30 |
 | `TOOLS_DIR` | **required**: agent-catalog `tools/`, mounted; a tool without a file gets no approval |
 | `FLOWS_DIR` | flow definitions, one `flow.yaml` per file, checked against `platform_api/flow.schema.json` at start |
@@ -81,7 +81,8 @@ slot is kept for it; the other slots go to the runs people wait for first. The l
 placeholders until capacity has been measured.
 
 **Catalog changes:** the console opens pull requests on `console/*` branches, never merges. Only
-`agent.yaml`, `prompt.md`, `skills/**` and `evals/<agent>/**` of the caller's tenant. The draft of a
+`agent.yaml`, `prompt.md`, `skills/**`, `evals/<agent>/**` of the caller's tenant and
+`evals/skills/<skill>.yaml` of a skill only this agent has. The draft of a
 test case comes from agent-catalog (`catalog_kit.failure`), a path dependency like `contracts`. The
 draft is only shown; the expert posts it back with invented question and tool texts.
 

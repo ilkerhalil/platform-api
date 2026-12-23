@@ -54,6 +54,7 @@ class TestCaseIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     case: Case
+    checks: list[dict[str, Any]] = Field(default=[], max_length=20)  # as in checks.yaml
     invented_data: bool = False  # the expert confirms that it holds no real customer data
 
 
@@ -153,9 +154,12 @@ async def test_case(
         raise ApiError(422, "not_confirmed", "confirm that the case holds only invented data")
     if not body.case.expected_answer.strip():
         raise ApiError(422, "expected_answer_required", "write the expected answer")
+    if not body.checks:
+        raise ApiError(422, "check_required", "a test case needs at least one check")
     case = body.case.model_dump()
+    asked = {"case": case, "checks": body.checks}
     # Without a key, the same case for the same run is the same request.
-    key = idempotency_key or hashlib.sha256(json.dumps(case, sort_keys=True).encode()).hexdigest()
+    key = idempotency_key or hashlib.sha256(json.dumps(asked, sort_keys=True).encode()).hexdigest()
 
     async def build(tree: Tree) -> dict[str, str]:
         return await case_files(
@@ -166,6 +170,7 @@ async def test_case(
             services.settings.content_store_url,
             token,
             case,
+            body.checks,
         )
 
     change = await propose(
@@ -176,7 +181,7 @@ async def test_case(
         f"test-case:{run_id}:{key}",
         run.agent,
         f"test case from {run_id}",
-        case,
+        asked,
         build,
     )
     return Change(id=change.change_id, url=change.url, status="open")

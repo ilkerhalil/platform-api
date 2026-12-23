@@ -3,7 +3,7 @@
 import hashlib
 import json
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
 
 import yaml
@@ -24,14 +24,33 @@ _SEGMENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,99}")
 Tree = dict[str, tuple[str, str]]
 
 
-def editable(agent: str, path: str) -> bool:
-    """agent.yaml, prompt.md and skills/ of the package, and the agent's evals. Never code."""
+def _own_skill(agent: str, skill: str, paths: Iterable[str]) -> bool:
+    """The agent has this skill and nobody else does, so its test is not a shared file."""
+    holders = set()
+    for path in paths:
+        parts = path.split("/")
+        if len(parts) > 2 and parts[:2] == ["skills", skill]:
+            holders.add("")  # the shared library
+        elif len(parts) > 4 and parts[0] == "agents" and parts[2:4] == ["skills", skill]:
+            holders.add(parts[1])
+    return holders == {agent}
+
+
+def editable(agent: str, path: str, paths: Iterable[str]) -> bool:
+    """agent.yaml, prompt.md and skills/ of the package, the agent's evals and the tests of its
+    own skills. Never code. `paths` is everything there is once the change is made."""
     parts = path.split("/")
     if not all(_SEGMENT.fullmatch(part) for part in parts) or parts[-1].lower() == "agent.py":
         return False
     if parts[:2] == ["agents", agent]:
         rest = parts[2:]
         return rest in (["agent.yaml"], ["prompt.md"]) or (len(rest) > 1 and rest[0] == "skills")
+    if parts[:2] == ["evals", "skills"]:  # also when an agent is called "skills"
+        return (
+            len(parts) == 3
+            and parts[2].endswith(".yaml")
+            and _own_skill(agent, parts[2].removesuffix(".yaml"), paths)
+        )
     return parts[:2] == ["evals", agent] and len(parts) > 2
 
 
@@ -69,14 +88,14 @@ async def read_files(repo: Repository, base: str, tenant: str, agent: str) -> li
     return [
         {"path": path, "content": await repo.blob(sha)}
         for path, (mode, sha) in sorted(tree.items())
-        if mode in ("100644", "100755") and editable(agent, path)
+        if mode in ("100644", "100755") and editable(agent, path, tree)
     ]
 
 
 def check_files(tenant: str, agent: str, files: dict[str, str], tree: Tree, exists: bool) -> None:
     for path, content in files.items():
         details = {"path": path}
-        if not editable(agent, path):
+        if not editable(agent, path, [*tree, *files]):
             raise ApiError(
                 422, "path_not_allowed", "this path cannot be changed from here", details=details
             )

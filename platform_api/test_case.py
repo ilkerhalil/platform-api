@@ -2,11 +2,14 @@
 
 import asyncio
 import json
+import re
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import httpx
+import yaml
+from catalog_kit.eval.checks import check_definition_problems
 from catalog_kit.failure import Draft, PlatformSource, draft_case
 from catalog_kit.package import Package
 from catalog_kit.tools import CatalogError
@@ -128,9 +131,14 @@ async def case_files(
     content_url: str | None,
     token: str,
     rewritten: dict[str, Any],
+    checks: list[dict[str, Any]],
 ) -> dict[str, str]:
-    """evals/<agent>/cases.jsonl with the expert's case added. Of the draft only the id, the
-    suite and the tags are used; its notes quote the run and stay out."""
+    """evals/<agent>/cases.jsonl with the expert's case added, and its checks in checks.yaml.
+    Of the draft only the id, the suite and the tags are used; its notes quote the run and stay
+    out."""
+    manifest = await manifest_of(repo, tree, run.tenant, run.agent)
+    if manifest is not None:
+        _check_checks(checks, manifest.get("output_schema"))
     original = (await draft(sessions, repo, tree, run, content_url, token)).case
     _check_rewritten(original, rewritten)
     # `catalog validate` refuses a drafted case until a person has confirmed this.
@@ -141,4 +149,45 @@ async def case_files(
         raise ApiError(409, "case_exists", "this run is already a test case")
     if old and not old.endswith("\n"):
         old += "\n"
-    return {path: old + json.dumps(case, ensure_ascii=False) + "\n"}
+    checks_path = f"evals/{run.agent}/checks.yaml"
+    rules = await repo.blob(tree[checks_path][1]) if checks_path in tree else ""
+    return {
+        path: old + json.dumps(case, ensure_ascii=False) + "\n",
+        checks_path: _add_checks(rules, case["id"], mask_value(checks)),
+    }
+
+
+def _check_checks(checks: list[dict[str, Any]], output_schema: Any) -> None:
+    try:
+        problems = [p for c in checks for p in check_definition_problems(c, output_schema)]
+    except TypeError as exc:  # a value of a shape the check does not take
+        raise ApiError(422, "invalid_check", "a check is not well formed") from exc
+    if problems:
+        raise ApiError(422, "invalid_check", "; ".join(problems)[:500])
+
+
+def _add_checks(text: str, case_id: str, checks: list[dict[str, Any]]) -> str:
+    """Written into the text, not dumped again: the comments of the file stay."""
+    lines = text.splitlines()
+    at = next(
+        (i for i, line in enumerate(lines) if re.match(r"cases:\s*(\{\}\s*)?(#.*)?$", line)), None
+    )
+    if at is None:
+        lines.append("cases:")
+        at = len(lines) - 1
+    lines[at] = lines[at].replace("{}", "").rstrip()
+    below = (re.match(r"( +)[^ #]", line) for line in lines[at + 1 :])
+    indent = next((m.group(1) for m in below if m), "  ")
+    block = [f"{indent}{case_id}:"]
+    block += [f"{indent}- {json.dumps(c, ensure_ascii=False)}" for c in checks]
+    lines[at + 1 : at + 1] = block
+    result = "\n".join(lines) + "\n"
+    try:
+        old = yaml.safe_load(text) or {}
+        expected = old | {"cases": (old.get("cases") or {}) | {case_id: checks}}
+        written = yaml.safe_load(result)
+    except (yaml.YAMLError, TypeError, AttributeError):
+        written, expected = None, {}
+    if written != expected:
+        raise ApiError(422, "checks_yaml_unsupported", "add this case to checks.yaml by hand")
+    return result
