@@ -4,10 +4,10 @@ from datetime import UTC, datetime
 from typing import Any
 
 from platform_contracts import TERMINAL, check_transition
-from sqlalchemy import func, select, text, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from platform_api.db.models import Run, RunEvent
+from platform_api.db.models import Approval, Checkpoint, CheckpointWrite, Run, RunEvent
 
 CHANNEL = "run_events"
 
@@ -59,12 +59,19 @@ async def transition(
     if run is None:
         raise LookupError(run_id)
     check_transition(run.status, target)
+    if run.status == "running" and run.attempt_started_at is not None:
+        run.seconds_used += (now() - run.attempt_started_at).total_seconds()
     run.status = target
+    if target != "running":
+        run.slot = False  # a paused or finished run occupies nothing
     if target == "running":
         run.started_at = run.started_at or now()
-        run.heartbeat_at = now()
+        run.attempt_started_at = run.heartbeat_at = now()
     if target in TERMINAL:
         run.finished_at = now()
+        run.ready_at = None
+        await _discard_pause_state(session, run_id)
+        await _end_children(session, tenant, run_id, target)
     for name, value in fields.items():
         setattr(run, name, value)
     await session.flush()
@@ -72,9 +79,44 @@ async def transition(
     return run
 
 
-async def lock_agent(session: AsyncSession, tenant: str, agent: str, *, shared: bool) -> None:
-    """Orders accepting a run against freezing its agent. Released at commit."""
-    function = "pg_advisory_xact_lock_shared" if shared else "pg_advisory_xact_lock"
-    await session.execute(
-        text(f"SELECT {function}(hashtextextended(:key, 0))"), {"key": f"agent:{tenant}/{agent}"}
+async def _end_children(session: AsyncSession, tenant: str, run_id: str, ended: str) -> None:
+    """Agents called by a finished run have nobody to answer."""
+    children = await session.scalars(
+        select(Run.run_id)
+        .where(
+            Run.tenant == tenant,
+            Run.parent_run_id == run_id,
+            Run.trigger == "agent",
+            Run.status.not_in(TERMINAL),
+        )
+        .with_for_update()
     )
+    for child in children.all():
+        await transition(session, tenant, child, "frozen" if ended == "frozen" else "cancelled")
+
+
+async def _discard_pause_state(session: AsyncSession, run_id: str) -> None:
+    """A finished run keeps no agent state and waits for no decision."""
+    await session.execute(delete(Checkpoint).where(Checkpoint.run_id == run_id))
+    await session.execute(delete(CheckpointWrite).where(CheckpointWrite.run_id == run_id))
+    await session.execute(
+        update(Approval)
+        .where(Approval.run_id == run_id, Approval.status == "pending")
+        .values(status="expired")
+    )
+
+
+async def _advisory_lock(session: AsyncSession, key: str, *, shared: bool = False) -> None:
+    """Released at commit."""
+    function = "pg_advisory_xact_lock_shared" if shared else "pg_advisory_xact_lock"
+    await session.execute(text(f"SELECT {function}(hashtextextended(:key, 0))"), {"key": key})
+
+
+async def lock_agent(session: AsyncSession, tenant: str, agent: str, *, shared: bool) -> None:
+    """Orders accepting a run against freezing its agent."""
+    await _advisory_lock(session, f"agent:{tenant}/{agent}", shared=shared)
+
+
+async def lock_team(session: AsyncSession, tenant: str, team: str) -> None:
+    """Orders counting a team's runs against adding to them."""
+    await _advisory_lock(session, f"team:{tenant}/{team}")

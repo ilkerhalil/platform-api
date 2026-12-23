@@ -66,7 +66,7 @@ def test_rotation_does_not_cut_a_running_run(
     old_token = world.requests[run_id]["run_token"]
     verify(after, old_token)
     response = after.http.get(f"/v1/runs/{run_id}/input", headers=box_auth(world, run_id))
-    assert response.json() == {"input": {"ticket": "T-1"}}
+    assert response.json() == {"input": {"ticket": "T-1"}, "resume": None}
 
     # once the old key is dropped its tokens stop working
     dropped = start_api(make_settings(run_token_key_file=new_key))
@@ -99,11 +99,11 @@ def test_finished_run_is_inactive_and_its_token_refused(
     run_id = started(api, world)
     gateway = api.auth(sub="policy-service", roles=("service",), tenant="platform")
     active = f"/v1/runs/{run_id}/active"
-    assert api.http.get(active, headers=gateway).json() == {"active": True}
+    assert api.http.get(active, headers=gateway).json() == {"active": True, "tainted": False}
     assert api.http.get(active, headers=api.auth()).status_code == 403
 
     api.http.post(f"/v1/runs/{run_id}:cancel", headers=api.auth())
-    assert api.http.get(active, headers=gateway).json() == {"active": False}
+    assert api.http.get(active, headers=gateway).json() == {"active": False, "tainted": False}
     response = api.http.get(f"/v1/runs/{run_id}/input", headers=box_auth(world, run_id))
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "run_finished"
@@ -140,7 +140,8 @@ def test_box_request_never_outlives_the_run_limit(settings: Settings) -> None:
         run_id="run_" + "1" * 32, tenant="acme", agent="triage", version="1.0.0",
         package_digest="sha256:" + "b" * 64, env="pilot", subject_type="system",
         subject_hash="sub_x", chain=["triage"], trace_id="2" * 32, pilot_group=None,
-        max_seconds=60, max_steps=5, budget_usd=1.0, started_at=datetime(2030, 1, 1, tzinfo=UTC),
+        max_seconds=60, max_steps=5, budget_usd=1.0,
+        attempt_started_at=datetime(2030, 1, 1, tzinfo=UTC), attempt=1, seconds_used=0, cost_usd=0,
     )  # fmt: skip
     signer = Signer(settings.run_token_key_file, [])
     token = box_request(signer, run)["run_token"]

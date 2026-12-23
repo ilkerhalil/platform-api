@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -13,12 +14,13 @@ import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
+from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 from platform_api.api.app import create_app
 from platform_api.config import Settings
-from tests.fakes import World, fake_app, serve
+from tests.fakes import TOOLS, World, fake_app, serve
 
 DATABASE_URL = os.environ.get(
     "TEST_DATABASE_URL", "postgresql+psycopg://postgres:dev@127.0.0.1:55432/platform_api"
@@ -41,7 +43,8 @@ def database() -> None:
 def db(database: None) -> Iterator[psycopg.Connection[Any]]:
     with psycopg.connect(CONNINFO, autocommit=True) as connection:
         connection.execute(
-            "TRUNCATE run, run_event, idempotency_key, subject, procrastinate_jobs, "
+            "TRUNCATE flow_run, run, run_event, idempotency_key, subject, approval, checkpoint, "
+            "checkpoint_write, feedback, webhook_event, catalog_change, procrastinate_jobs, "
             "procrastinate_workers CASCADE"
         )
         yield connection
@@ -82,6 +85,11 @@ def make_settings(
     db: psycopg.Connection[Any], fakes: tuple[World, str], world: World, tmp_path: Path
 ) -> Callable[..., Settings]:
     key_file = write_ec_key(tmp_path / "run-token.pem")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name, text in TOOLS.items():
+        (tools / f"{name}.yaml").write_text(text, encoding="utf-8")
+    data_key = Fernet.generate_key().decode()
 
     def make(**overrides: Any) -> Settings:
         url = fakes[1]
@@ -98,6 +106,9 @@ def make_settings(
             "poll_seconds": 0.2,
             "heartbeat_timeout_seconds": 30,
             "stalled_worker_seconds": 2,
+            "tools_dir": tools,
+            "data_key": data_key,
+            "sweep_seconds": 0.2,
         }
         return Settings(**{**values, **overrides})
 
@@ -198,6 +209,8 @@ def worker_env(config: Settings) -> dict[str, str]:
         if name == "run_token_previous_key_files" or name == "oidc_algorithms":
             continue
         secret = getattr(value, "get_secret_value", None)
+        if isinstance(value, dict):
+            value = json.dumps(value)
         env[f"PLATFORM_{name.upper()}"] = secret() if secret else str(value)
     return env
 

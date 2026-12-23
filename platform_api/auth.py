@@ -8,7 +8,9 @@ import jwt
 from platform_api.config import Settings
 from platform_api.errors import ApiError
 
-ROLES = frozenset({"viewer", "developer", "approver", "security", "service"})
+ROLES = frozenset(
+    {"viewer", "developer", "approver", "security", "expert", "content_reader", "service"}
+)
 
 
 @dataclass(frozen=True)

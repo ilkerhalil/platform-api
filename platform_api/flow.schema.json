@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Flow",
+  "description": "flow.yaml: agents in a fixed order. References are checked by flow_spec.py.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["flow", "tenant", "steps"],
+  "properties": {
+    "flow": {"$ref": "#/$defs/name"},
+    "tenant": {"$ref": "#/$defs/name"},
+    "input": {"type": "object", "description": "JSON Schema of the flow input."},
+    "timeout_seconds": {"type": "integer", "minimum": 1},
+    "steps": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"$ref": "#/$defs/step"}}
+  },
+  "$defs": {
+    "name": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,62}$"},
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,62}$", "not": {"const": "input"}},
+    "ref": {"type": "string", "pattern": "^[a-z][a-z0-9_-]*\\.[A-Za-z_][A-Za-z0-9_-]*$"},
+    "constant": {"type": ["string", "number", "boolean", "null"]},
+    "source": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["from"],
+          "properties": {"from": {"$ref": "#/$defs/ref"}}
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["value"],
+          "properties": {"value": true}
+        }
+      ]
+    },
+    "step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id"],
+      "oneOf": [{"required": ["agent"]}, {"required": ["person"]}],
+      "dependentSchemas": {
+        "person": {
+          "properties": {"input": false, "output": false, "loop": false, "on_error": false}
+        }
+      },
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "agent": {"$ref": "#/$defs/name"},
+        "person": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "description": "Question a person with the role approver answers."
+        },
+        "after": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/id"},
+          "description": "Earlier steps to wait for. Left out: the step before this one."
+        },
+        "when": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["from", "equals"],
+          "properties": {"from": {"$ref": "#/$defs/ref"}, "equals": {"$ref": "#/$defs/constant"}}
+        },
+        "input": {"type": "object", "additionalProperties": {"$ref": "#/$defs/source"}},
+        "output": {
+          "type": "object",
+          "required": ["type", "properties"],
+          "properties": {"type": {"const": "object"}, "properties": {"type": "object"}}
+        },
+        "loop": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["to", "field", "equals", "max"],
+          "properties": {
+            "to": {"$ref": "#/$defs/id"},
+            "field": {"type": "string"},
+            "equals": {"$ref": "#/$defs/constant"},
+            "max": {"type": "integer", "minimum": 1, "maximum": 20}
+          }
+        },
+        "on_error": {"enum": ["fail", "continue", "person"]},
+        "timeout_seconds": {"type": "integer", "minimum": 1}
+      }
+    }
+  }
+}

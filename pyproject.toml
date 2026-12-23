@@ -9,6 +9,7 @@ description = "Entry point of the agent platform: runs, run tokens, run events a
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "agent-catalog",
     "fastapi>=0.115",
     "uvicorn>=0.32",
     "sqlalchemy[asyncio]>=2.0.36",
@@ -19,12 +20,16 @@ dependencies = [
     "pyjwt[crypto]>=2.9",
     "pydantic-settings>=2.6",
     "platform-contracts",
+    "cryptography>=43",
+    "jsonschema>=4.21",
+    "pyyaml>=6",
 ]
 
 [dependency-groups]
-dev = ["pytest>=8.3", "ruff>=0.7", "mypy>=1.13"]
+dev = ["pytest>=8.3", "ruff>=0.7", "mypy>=1.13", "types-jsonschema", "types-pyyaml"]
 
 [tool.uv.sources]
+agent-catalog = { path = "../agent-catalog" }
 platform-contracts = { path = "../platform-ops/contracts" }
 
 [tool.hatch.build.targets.wheel]
