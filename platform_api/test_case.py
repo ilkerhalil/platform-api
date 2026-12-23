@@ -112,12 +112,20 @@ def _texts(value: Any) -> Iterator[str]:
             yield from _texts(item)
 
 
-def _check_rewritten(original: dict[str, Any], case: dict[str, Any]) -> None:
-    """The question and the texts of the tool data must be invented. Codes of up to three
-    letters (a currency) and values without letters (dates, amounts) may stay."""
-    for part, label, shortest in (("input", "the question", 1), ("state", "a tool text", 4)):
-        old = [t for t in _texts(original[part]) if len(t) >= shortest]
-        new = list(_texts(case[part]))
+def _check_rewritten(
+    original: dict[str, Any], case: dict[str, Any], checks: list[dict[str, Any]]
+) -> None:
+    """The question and the texts of the tool data must be invented, and the originals may not
+    come back in the answer or the checks. Codes of up to three letters (a currency) and values
+    without letters (dates, amounts) may stay."""
+    answer = [case["expected_answer"], checks]
+    for old_part, new_part, label, shortest in (
+        (original["input"], case["input"], "the question", 1),
+        (original["state"], case["state"], "a tool text", 4),
+        ([original["input"], original["state"]], answer, "a text in the answer or the checks", 4),
+    ):
+        old = [t for t in _texts(old_part) if len(t) >= shortest]
+        new = list(_texts(new_part))
         for text in old:
             if any(c.isalpha() for c in text) and any(text in candidate for candidate in new):
                 raise ApiError(422, "original_text", f"{label} is still the original of the run")
@@ -140,7 +148,7 @@ async def case_files(
     if manifest is not None:
         _check_checks(checks, manifest.get("output_schema"))
     original = (await draft(sessions, repo, tree, run, content_url, token)).case
-    _check_rewritten(original, rewritten)
+    _check_rewritten(original, rewritten, checks)
     # `catalog validate` refuses a drafted case until a person has confirmed this.
     case = original | mask_value(rewritten) | {"invented_data": True}
     path = f"evals/{run.agent}/cases.jsonl"

@@ -253,10 +253,14 @@ def test_a_run_marked_wrong_becomes_a_test_case(
         (invented | {"input": {"text": f"Hi. {original.upper()} "}}, True, "original_text"),
         (invented | {"input": STEPS["m1"][1]["input"][0]}, True, "original_text"),
         (invented | {"state": {"kb": ["rule"]}}, True, "original_text"),
+        (invented | {"expected_answer": f"To '{original}': 2."}, True, "original_text"),
     ):
         refused = post(changed, confirmed)
         assert refused.status_code == 422, refused.text
         assert refused.json()["error"]["code"] == code
+    checks[:] = [{"type": "forbidden", "phrases": [original]}]
+    assert post(invented).json()["error"]["code"] == "original_text"
+    checks[:] = [{"type": "tool_called", "tool": "kb.search"}]
     assert not hub.pulls
 
     response = post(invented)

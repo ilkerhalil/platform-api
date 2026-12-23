@@ -31,9 +31,7 @@ def upgrade() -> None:
     op.add_column("run", sa.Column("slot", sa.Boolean, nullable=False, server_default="false"))
     op.add_column("run", sa.Column("borrowed", sa.Boolean, nullable=False, server_default="false"))
     op.add_column("run", sa.Column("caller_name", sa.String, nullable=False, server_default=""))
-    op.add_column(
-        "run", sa.Column("peer_budget_usd", sa.Float, nullable=False, server_default="0")
-    )
+    op.add_column("run", sa.Column("peer_budget_usd", sa.Float, nullable=False, server_default="0"))
     op.add_column("run", sa.Column("own_scopes", JSONB))
     op.add_column("run", sa.Column("scope_ceiling", JSONB))
     op.create_index("run_parent", "run", ["parent_run_id"])
