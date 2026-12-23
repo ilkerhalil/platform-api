@@ -55,7 +55,7 @@ class Settings(BaseSettings):
     jira_webhook_mode: Literal["signature", "secret_path"] = "signature"
     webhook_routes: Path | None = None
 
-    # docket's manifest has no run limits, so they are set here.
+    # A manifest's `limits` can only lower these.
     max_seconds: int = 900
     max_steps: int = 50
 

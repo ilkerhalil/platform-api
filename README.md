@@ -104,6 +104,13 @@ webhook can be set up is not built.
 **Sequential runs:** runs whose input names the same repository (`input.repo`) execute one at a
 time within a tenant.
 
+## Input schema and limits
+
+When the manifest has `input_schema`, every new run (API, flow step, webhook, child) is checked
+before anything is queued: 422 `invalid_input`, naming the field and never its value. A schema that
+cannot be applied refuses the run (409 `input_schema_unusable`); references are never fetched.
+`limits.max_seconds` and `limits.max_steps` can only lower the platform's limits.
+
 ## Develop
 
 ```

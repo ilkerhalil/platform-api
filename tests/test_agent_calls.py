@@ -221,3 +221,24 @@ def test_children_end_with_their_parent(
     until(lambda: api.run(child)["status"] == expected)
     until(lambda: child in world.deleted)
     assert call(api, parent, key="late").json()["error"]["code"] == "run_not_active"
+
+
+def test_a_child_is_checked_like_any_run(
+    api: Api, world: World, workers: Workers, db: psycopg.Connection[Any]
+) -> None:
+    workers.start()
+    parent = started(api, world)
+    assert ceiling(api, parent, "kb:read") == 204
+    world.manifest["input_schema"] = {"type": "object", "required": ["ticket"]}
+    world.manifest["limits"] = {"max_seconds": 30, "max_steps": 4}
+
+    refused = call(api, parent, text="synthetic-value-7731")
+
+    assert refused.status_code == 422 and refused.json()["error"]["code"] == "invalid_input"
+    assert "synthetic-value-7731" not in refused.text
+    child = call(api, parent, key="k2", text={"ticket": "T-2"})
+    assert child.status_code == 202, child.text
+    row = db.execute(
+        "SELECT max_seconds, max_steps FROM run WHERE run_id = %s", (child.json()["run_id"],)
+    ).fetchone()
+    assert row == (30, 4)

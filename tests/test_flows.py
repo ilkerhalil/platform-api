@@ -575,3 +575,18 @@ def test_another_tenant_sees_nothing(api: Api, world: World) -> None:
 def test_broken_definitions_are_refused(steps: list[dict[str, Any]]) -> None:
     with pytest.raises(Exception, match="."):
         check({"flow": "bad", "tenant": "acme", "steps": steps})
+
+
+@pytest.mark.usefixtures("worker")
+def test_a_step_whose_input_does_not_fit_the_agent_fails(
+    api: Api, world: World, db: psycopg.Connection[Any]
+) -> None:
+    world.manifest["input_schema"] = {"type": "object", "required": ["ticket"]}
+    flow = Flow(api, world, "line")
+
+    flow.finish("po", {"note": "synthetic-value-7731"})
+
+    ended = flow.reaches("failed")
+    assert ended["error"]["code"] == "invalid_input"
+    assert "synthetic-value-7731" not in json.dumps(ended["error"])
+    assert agents_started(db) == ["po"]

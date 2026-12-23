@@ -18,6 +18,7 @@ from platform_api.db.models import IdempotencyKey, Run, Subject
 from platform_api.db.runs import append_event, get_run, lock_agent, lock_team, now
 from platform_api.dispatch import BACKGROUND, make_ready
 from platform_api.errors import ApiError
+from platform_api.manifest_limits import check_input, lowered
 from platform_api.tokens import pseudonym
 
 
@@ -112,6 +113,9 @@ async def accept_run(deps: Deps, request: NewRun) -> str:
         pilots = manifest.get("pilot_groups")
         if request.env == "pilot" and pilots and request.pilot_group not in pilots:
             raise ApiError(403, "not_in_pilot", "the agent is limited to its pilot groups")
+        check_input(manifest, request.input)
+        max_seconds = lowered(manifest, "max_seconds", deps.settings.max_seconds)
+        max_steps = lowered(manifest, "max_steps", deps.settings.max_steps)
         digest = manifest.get("package_digest") or manifest.get("content_digest")
         if not digest:
             raise ApiError(
@@ -166,8 +170,8 @@ async def accept_run(deps: Deps, request: NewRun) -> str:
             pilot_group=request.pilot_group,
             tainted=request.tainted,
             input=request.input,
-            max_seconds=deps.settings.max_seconds,
-            max_steps=deps.settings.max_steps,
+            max_seconds=max_seconds,
+            max_steps=max_steps,
             budget_usd=budget,
             peer_budget_usd=peer_budget,
             caller_name=request.caller_name,
@@ -178,6 +182,8 @@ async def accept_run(deps: Deps, request: NewRun) -> str:
             columns |= await child_fields(
                 session, deps.settings, parent, agent, request.caller_name, manifest
             )
+            # The parent's remaining time and the agent's own limit both apply.
+            columns["max_seconds"] = min(columns["max_seconds"], max_seconds)
         run = Run(**columns)
         session.add(run)
         await session.flush()

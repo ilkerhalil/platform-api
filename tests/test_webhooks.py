@@ -251,3 +251,12 @@ def test_the_secret_address_is_not_logged() -> None:
     )
     RedactSecretPath().filter(record)
     assert SECRET not in record.getMessage() and "/v1/webhooks/jira/***" in record.getMessage()
+
+
+def test_a_webhook_whose_input_does_not_fit_is_recorded(
+    hooks: Api, world: World, db: psycopg.Connection[Any]
+) -> None:
+    world.manifest["input_schema"] = {"type": "object", "required": ["not_in_the_event"]}
+
+    assert outcome(db, github(hooks, github_body())) == ("refused_invalid_input", None)
+    assert run_count(db) == 0
